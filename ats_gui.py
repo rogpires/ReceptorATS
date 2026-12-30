@@ -333,6 +333,45 @@ class Stepper(QtWidgets.QFrame):
         self.value.setText(text)
 
 
+class PixmapView(QtWidgets.QLabel):
+    """Mostra uma imagem sempre inteira, ajustada ao espaço; clique abre ampliada."""
+
+    def __init__(self, text=""):
+        super().__init__(text)
+        self._pix = None
+        self.setAlignment(Qt.AlignCenter)
+        self.setMinimumSize(1, 1)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Ignored)
+
+    def set_pixmap(self, pix):
+        self._pix = pix
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Clique para ampliar")
+        self._refresh()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._refresh()
+
+    def _refresh(self):
+        if self._pix is None or self._pix.isNull():
+            return
+        scaled = self._pix.scaled(self.size() - QtCore.QSize(8, 8), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        super().setPixmap(scaled)
+
+    def mousePressEvent(self, ev):
+        if self._pix is None or self._pix.isNull():
+            return
+        dlg = QtWidgets.QDialog(self.window())
+        dlg.setWindowTitle("Tela do ATS Mini")
+        lay = QtWidgets.QVBoxLayout(dlg)
+        lab = QtWidgets.QLabel()
+        lab.setPixmap(self._pix.scaled(self._pix.width() * 3, self._pix.height() * 3,
+                                       Qt.KeepAspectRatio, Qt.FastTransformation))
+        lay.addWidget(lab)
+        dlg.exec()
+
+
 class WheelGraphics(pg.GraphicsLayoutWidget):
     def __init__(self, on_wheel):
         super().__init__()
@@ -705,8 +744,8 @@ class MainWindow(QtWidgets.QMainWindow):
         col.addWidget(save)
         col.addStretch(1)
         lay.addLayout(col)
-        self.screen_label = QtWidgets.QLabel("A captura leva alguns segundos.", objectName="muted")
-        self.screen_label.setAlignment(Qt.AlignCenter)
+        self.screen_label = PixmapView("A captura leva alguns segundos.")
+        self.screen_label.setObjectName("muted")
         lay.addWidget(self.screen_label, 1)
         self.screen_pix = None
         return w
@@ -885,8 +924,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 subprocess.run(["sips", "-s", "format", "png", res, "--out", png], capture_output=True)
                 pix = QtGui.QPixmap(png)
             self.screen_pix = pix
-            self.screen_label.setPixmap(pix.scaled(pix.width() * 1.2, pix.height() * 1.2,
-                                                   Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            if pix.isNull():
+                self.screen_label.setText("Não consegui ler a imagem capturada.")
+            else:
+                self.screen_label.set_pixmap(pix)
         elif tag == "scan":
             self.scan_btn.setText("Varrer")
             self.statusBar().showMessage(f"Varredura concluída: {len(res)} pontos", 6000)

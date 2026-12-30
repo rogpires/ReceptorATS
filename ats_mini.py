@@ -306,12 +306,12 @@ class ATSMini:
         return reply.strip()
 
     # ---------- captura de tela ----------
-    def screenshot(self, path: str) -> str:
+    def _capture_once(self) -> bytes:
         self._set_log(False)
-        time.sleep(0.3)
+        time.sleep(0.6)               # deixa chegar qualquer linha de status em trânsito
         self.ser.reset_input_buffer()
         self.send("C")
-        self._log_on = False  # o firmware desliga o log ao capturar
+        self._log_on = False          # o firmware desliga o log ao capturar
         buf = b""
         idle_since = time.monotonic()
         while time.monotonic() - idle_since < 1.0:
@@ -319,10 +319,30 @@ class ATSMini:
             if chunk:
                 buf += chunk
                 idle_since = time.monotonic()
-        hexdata = re.sub(rb"[^0-9a-fA-F]", b"", buf)
-        data = bytes.fromhex(hexdata[: len(hexdata) // 2 * 2].decode())
-        if not data.startswith(b"BM"):
-            raise RuntimeError("captura não parece um BMP")
+        # só linhas puramente hexadecimais (descarta status ou lixo misturado)
+        hexdata = b"".join(l.strip() for l in buf.splitlines()
+                           if re.fullmatch(rb"[0-9a-fA-F]+", l.strip() or b"-"))
+        i = hexdata.lower().find(b"424d")
+        while i >= 0 and i % 2:
+            i = hexdata.lower().find(b"424d", i + 1)
+        if i < 0:
+            raise RuntimeError("captura sem cabeçalho BMP")
+        data = bytes.fromhex(hexdata[i: i + (len(hexdata) - i) // 2 * 2].decode())
+        size = int.from_bytes(data[2:6], "little")
+        if len(data) < size:
+            raise RuntimeError(f"captura incompleta ({len(data)} de {size} bytes)")
+        return data[:size]
+
+    def screenshot(self, path: str, attempts: int = 3) -> str:
+        err = None
+        for _ in range(attempts):
+            try:
+                data = self._capture_once()
+                break
+            except RuntimeError as e:
+                err = e
+        else:
+            raise RuntimeError(f"falha na captura de tela: {err}")
         with open(path, "wb") as f:
             f.write(data)
         return path
