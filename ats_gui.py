@@ -1,0 +1,1160 @@
+#!/usr/bin/env python3
+"""ATS Mini Control: app de janela para o receptor ATS Mini (firmware v2.27).
+
+- Frequência, S-meter, SNR, bateria e controles do rádio pela USB serial
+- Analisador de espectro + waterfall do áudio do rádio (entrada de áudio do Mac)
+- Varredura RF da banda (RSSI por frequência), memórias e captura da tela do rádio
+"""
+from __future__ import annotations
+
+import os
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import deque
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import numpy as np
+import pyqtgraph as pg
+import serial
+import sounddevice as sd
+from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtCore import Qt, Signal
+
+from ats_mini import ATSMini, Status, parse_freq
+
+APP_NAME = "ATS Mini Control"
+pg.setConfigOptions(imageAxisOrder="row-major", antialias=True)
+
+# ---------- cores ----------
+BG = "#0a0e16"
+PANEL = "#111827"
+PANEL2 = "#161f31"
+BORDER = "#22304a"
+TEXT = "#d8e2f0"
+MUTED = "#7b8aa5"
+ACCENT = "#38bdf8"
+DIGITS = "#5eead4"
+AMBER = "#fbbf24"
+RED = "#f87171"
+GREEN = "#4ade80"
+
+
+# =====================================================================
+# Rádio: thread que é dona da porta serial
+# =====================================================================
+class RadioWorker(QtCore.QThread):
+    status = Signal(object)
+    connected = Signal(str)
+    disconnected = Signal(str)
+    busy = Signal(str)
+    result = Signal(str, object)
+    error = Signal(str)
+    scan_point = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.q: queue.Queue = queue.Queue()
+        self._stop = False
+        self.cancel = threading.Event()
+
+    def submit(self, fn, tag: str = "", label: str = ""):
+        self.q.put((fn, tag, label))
+
+    def stop(self):
+        self._stop = True
+        self.cancel.set()
+        self.wait(5000)
+
+    def _sleep(self, sec):
+        end = time.monotonic() + sec
+        while not self._stop and time.monotonic() < end:
+            time.sleep(0.05)
+
+    def run(self):
+        while not self._stop:
+            try:
+                radio = ATSMini()
+            except BaseException as e:  # find_port usa SystemExit
+                self.disconnected.emit(str(e))
+                self._sleep(2)
+                continue
+            radio.on_status = self.status.emit
+            self.connected.emit(radio.port)
+            try:
+                self._loop(radio)
+            except (serial.SerialException, OSError) as e:
+                self.disconnected.emit(f"Conexão perdida: {e}")
+            finally:
+                try:
+                    radio.close()
+                except Exception:
+                    pass
+            self._sleep(1)
+
+    def _loop(self, radio: ATSMini):
+        radio._set_log(True)
+        buf = b""
+        while not self._stop:
+            try:
+                fn, tag, label = self.q.get_nowait()
+            except queue.Empty:
+                fn = None
+            if fn is not None:
+                self.busy.emit(label)
+                self.cancel.clear()
+                try:
+                    res = fn(radio)
+                    if tag:
+                        self.result.emit(tag, res)
+                except (serial.SerialException, OSError):
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    self.error.emit(str(e))
+                finally:
+                    self.busy.emit("")
+                radio._set_log(True)
+                buf = b""
+                continue
+            chunk = radio.ser.read(radio.ser.in_waiting or 1)
+            if not chunk:
+                continue
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                st = Status.parse(line.decode("ascii", "replace"))
+                if st:
+                    self.status.emit(st)
+
+
+def do_scan(radio: ATSMini, start_hz, end_hz, step_desc, emit, cancel: threading.Event):
+    """Varre a banda lendo RSSI/SNR em cada passo e volta para onde estava."""
+    st0 = radio.stable_status()
+    orig_hz = st0.hz
+    presses = 0
+    pts = []
+    try:
+        radio.tune(start_hz)
+        st = radio.status()
+        while st.step != step_desc and presses < 12:
+            radio.step(1)
+            presses += 1
+            st = radio.status()
+        if st.step != step_desc:
+            raise ValueError(f"o passo {step_desc} não existe no modo {st.mode}")
+        st = radio.stable_status()
+        while not cancel.is_set():
+            pts.append((st.hz, st.rssi, st.snr))
+            emit(list(pts))
+            if st.hz >= end_hz:
+                break
+            prev = st.hz
+            radio.send("R")
+            limit = time.monotonic() + 3
+            while time.monotonic() < limit:
+                st = radio.status()
+                if st.hz != prev:
+                    break
+            if st.hz <= prev:  # chegou no fim da banda e deu a volta
+                break
+            st = radio.status()  # mais uma leitura para o RSSI assentar
+    finally:
+        if presses:
+            radio.step(-presses)
+        radio.tune(orig_hz)
+    return pts
+
+
+def do_goto_memory(radio: ATSMini, band, hz, mode):
+    radio.goto_band(band)
+    radio.goto_mode(mode)
+    return radio.tune(hz)
+
+
+# =====================================================================
+# Áudio: captura + buffer circular
+# =====================================================================
+class AudioEngine:
+    def __init__(self):
+        self.stream = None
+        self.sr = 48000
+        self.lock = threading.Lock()
+        self.ring = np.zeros(1 << 16, np.float32)
+        self.w = 0
+
+    @staticmethod
+    def inputs():
+        devs = []
+        for i, d in enumerate(sd.query_devices()):
+            if d["max_input_channels"] > 0:
+                devs.append((i, d["name"]))
+        return devs
+
+    def start(self, device):
+        self.stop()
+        info = sd.query_devices(device)
+        self.sr = int(info["default_samplerate"])
+        self.stream = sd.InputStream(device=device, channels=1, samplerate=self.sr,
+                                     blocksize=1024, dtype="float32", callback=self._cb)
+        self.stream.start()
+
+    def stop(self):
+        if self.stream:
+            try:
+                self.stream.stop()
+                self.stream.close()
+            except Exception:
+                pass
+        self.stream = None
+
+    def _cb(self, indata, frames, t, status):
+        x = indata[:, 0]
+        n = len(x)
+        L = len(self.ring)
+        with self.lock:
+            i = self.w % L
+            if i + n <= L:
+                self.ring[i:i + n] = x
+            else:
+                k = L - i
+                self.ring[i:] = x[:k]
+                self.ring[:n - k] = x[k:]
+            self.w += n
+
+    def latest(self, n):
+        with self.lock:
+            i = self.w % len(self.ring)
+            return np.roll(self.ring, -i)[-n:].copy(), self.w
+
+
+# =====================================================================
+# Widgets
+# =====================================================================
+class SMeter(QtWidgets.QWidget):
+    """S-meter: 0..34 dBµV = S0..S9, depois +10..+40 dB."""
+    SEGS = 34
+
+    def __init__(self):
+        super().__init__()
+        self.rssi = 0.0
+        self.peak = 0.0
+        self.setMinimumSize(300, 64)
+
+    @staticmethod
+    def frac(rssi):
+        if rssi <= 34:
+            return 0.62 * max(rssi, 0) / 34
+        return 0.62 + 0.38 * min(rssi - 34, 40) / 40
+
+    @staticmethod
+    def s_text(rssi):
+        if rssi <= 34:
+            return f"S{max(0, min(9, round(rssi / 34 * 9)))}"
+        return f"S9+{round(rssi - 34)}"
+
+    def set_value(self, rssi):
+        self.rssi = rssi
+        self.peak = max(self.peak - 1.5, rssi)
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        bar = QtCore.QRectF(6, 26, w - 30, 16)
+        seg_w = bar.width() / self.SEGS
+        lit = self.frac(self.rssi)
+        peak = self.frac(self.peak)
+        for i in range(self.SEGS):
+            pos = (i + 0.5) / self.SEGS
+            if pos < 0.62:
+                c = QtGui.QColor(GREEN)
+            elif pos < 0.8:
+                c = QtGui.QColor(AMBER)
+            else:
+                c = QtGui.QColor(RED)
+            if pos > lit:
+                c.setAlpha(38)
+            r = QtCore.QRectF(bar.left() + i * seg_w + 1, bar.top(), seg_w - 2, bar.height())
+            p.fillRect(r, c)
+        px = bar.left() + peak * bar.width()
+        p.fillRect(QtCore.QRectF(px - 1, bar.top() - 2, 2, bar.height() + 4), QtGui.QColor("#ffffff"))
+        p.setPen(QtGui.QColor(MUTED))
+        f = p.font()
+        f.setPointSize(10)
+        p.setFont(f)
+        for label, rssi in (("1", 34 / 9), ("3", 34 / 3), ("5", 34 * 5 / 9), ("7", 34 * 7 / 9),
+                            ("9", 34), ("+20", 54), ("+40", 74)):
+            x = bar.left() + self.frac(rssi) * bar.width()
+            p.drawText(QtCore.QRectF(x - 20, bar.bottom() + 2, 40, 16), Qt.AlignCenter, label)
+        p.setPen(QtGui.QColor(TEXT))
+        f.setPointSize(13)
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(QtCore.QRectF(4, 0, w - 8, 22), Qt.AlignLeft | Qt.AlignVCenter, self.s_text(self.rssi))
+        f.setBold(False)
+        f.setPointSize(11)
+        p.setFont(f)
+        p.setPen(QtGui.QColor(MUTED))
+        p.drawText(QtCore.QRectF(4, 0, w - 8, 22), Qt.AlignRight | Qt.AlignVCenter, f"{self.rssi:.0f} dBµV")
+
+
+class Stepper(QtWidgets.QFrame):
+    def __init__(self, title, on_step):
+        super().__init__()
+        self.setObjectName("card")
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(2)
+        t = QtWidgets.QLabel(title.upper())
+        t.setObjectName("cardTitle")
+        t.setAlignment(Qt.AlignCenter)
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(4)
+        self.down = QtWidgets.QToolButton(text="◀")
+        self.up = QtWidgets.QToolButton(text="▶")
+        self.value = QtWidgets.QLabel("—")
+        self.value.setObjectName("cardValue")
+        self.value.setAlignment(Qt.AlignCenter)
+        self.value.setMinimumWidth(56)
+        self.down.clicked.connect(lambda: on_step(-1))
+        self.up.clicked.connect(lambda: on_step(1))
+        row.addWidget(self.down)
+        row.addWidget(self.value, 1)
+        row.addWidget(self.up)
+        lay.addWidget(t)
+        lay.addLayout(row)
+
+    def set(self, text):
+        self.value.setText(text)
+
+
+class WheelGraphics(pg.GraphicsLayoutWidget):
+    def __init__(self, on_wheel):
+        super().__init__()
+        self.on_wheel = on_wheel
+
+    def wheelEvent(self, ev):
+        self.on_wheel(ev)
+        ev.accept()
+
+
+class RFAxis(pg.AxisItem):
+    """Eixo X: mostra frequência RF (SSB) ou Hz de áudio (AM/FM)."""
+
+    def __init__(self, win, **kw):
+        super().__init__("bottom", **kw)
+        self.win = win
+
+    def tickStrings(self, values, scale, spacing):
+        st = self.win.last
+        if st and st.mode in ("USB", "LSB"):
+            dec = 3 if spacing < 1000 else 2
+            return [f"{(st.hz + v) / 1e3:.{dec}f}" for v in values]
+        return [f"{abs(v):.0f}" for v in values]
+
+
+# =====================================================================
+# Janela principal
+# =====================================================================
+class MainWindow(QtWidgets.QMainWindow):
+    FFT_N = 8192
+    WF_ROWS = 360
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(APP_NAME)
+        self.settings = QtCore.QSettings("ReceptorATS", "ATSMiniControl")
+        self.last: Status | None = None
+        self.hist = deque(maxlen=600)
+        self.t0 = time.monotonic()
+        self._wacc = 0.0
+        self._pending_rot = 0
+        self._busy = ""
+        self.scan_pts = []
+
+        self.worker = RadioWorker()
+        self.audio = AudioEngine()
+
+        self._build_ui()
+        self._apply_style()
+        self._connect_worker()
+        self._setup_shortcuts()
+
+        self.rot_timer = QtCore.QTimer(self, singleShot=True, interval=90, timeout=self._flush_rotation)
+        self.dsp_timer = QtCore.QTimer(self, interval=40, timeout=self._dsp_tick)
+        self._dsp_reset()
+        self._last_w = -1
+        self._silent_since = None
+
+        geo = self.settings.value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+        else:
+            self.resize(1280, 860)
+
+        self.worker.start()
+        QtCore.QTimer.singleShot(300, self._start_audio)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        root = QtWidgets.QVBoxLayout(central)
+        root.setContentsMargins(14, 12, 14, 10)
+        root.setSpacing(10)
+
+        # ---- cabeçalho
+        header = QtWidgets.QFrame(objectName="header")
+        hl = QtWidgets.QHBoxLayout(header)
+        hl.setContentsMargins(18, 10, 18, 10)
+        hl.setSpacing(22)
+
+        freq_box = QtWidgets.QVBoxLayout()
+        freq_box.setSpacing(0)
+        badges = QtWidgets.QHBoxLayout()
+        badges.setSpacing(6)
+        self.band_badge = QtWidgets.QLabel("—", objectName="badge")
+        self.mode_badge = QtWidgets.QLabel("—", objectName="badgeAccent")
+        self.conn_badge = QtWidgets.QLabel("procurando rádio…", objectName="conn")
+        badges.addWidget(self.band_badge)
+        badges.addWidget(self.mode_badge)
+        badges.addStretch(1)
+        freq_box.addLayout(badges)
+        frow = QtWidgets.QHBoxLayout()
+        self.lcd = QtWidgets.QLCDNumber(9)
+        self.lcd.setSegmentStyle(QtWidgets.QLCDNumber.Flat)
+        self.lcd.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.lcd.setMinimumSize(430, 96)
+        self.lcd.setToolTip("Role o mouse/trackpad para sintonizar (Shift = 10 passos)")
+        pal = self.lcd.palette()
+        pal.setColor(QtGui.QPalette.WindowText, QtGui.QColor(DIGITS))
+        self.lcd.setPalette(pal)
+        glow = QtWidgets.QGraphicsDropShadowEffect(blurRadius=28, offset=QtCore.QPointF(0, 0))
+        glow.setColor(QtGui.QColor(94, 234, 212, 150))
+        self.lcd.setGraphicsEffect(glow)
+        self.lcd.installEventFilter(self)
+        self.unit = QtWidgets.QLabel("kHz", objectName="unit")
+        frow.addWidget(self.lcd)
+        frow.addWidget(self.unit, 0, Qt.AlignBottom)
+        freq_box.addLayout(frow)
+        hl.addLayout(freq_box, 3)
+
+        meters = QtWidgets.QVBoxLayout()
+        meters.setSpacing(6)
+        self.smeter = SMeter()
+        meters.addWidget(self.smeter)
+        mrow = QtWidgets.QHBoxLayout()
+        self.snr_label = QtWidgets.QLabel("SNR —", objectName="stat")
+        self.bat_label = QtWidgets.QLabel("Bateria —", objectName="stat")
+        mrow.addWidget(self.snr_label)
+        mrow.addStretch(1)
+        mrow.addWidget(self.bat_label)
+        meters.addLayout(mrow)
+        hl.addLayout(meters, 2)
+
+        right = QtWidgets.QVBoxLayout()
+        right.addWidget(self.conn_badge, 0, Qt.AlignRight)
+        goto = QtWidgets.QHBoxLayout()
+        self.freq_edit = QtWidgets.QLineEdit(placeholderText="7.074M, 7074k…")
+        self.freq_edit.setFixedWidth(150)
+        self.freq_edit.returnPressed.connect(self._goto_freq)
+        go = QtWidgets.QPushButton("Sintonizar", objectName="primary")
+        go.clicked.connect(self._goto_freq)
+        goto.addWidget(self.freq_edit)
+        goto.addWidget(go)
+        right.addLayout(goto)
+        self.busy_label = QtWidgets.QLabel("", objectName="busy")
+        right.addWidget(self.busy_label, 0, Qt.AlignRight)
+        hl.addLayout(right, 0)
+        root.addWidget(header)
+
+        # ---- controles
+        ctr = QtWidgets.QHBoxLayout()
+        ctr.setSpacing(8)
+        self.st_band = Stepper("Banda", lambda d: self._cmd(lambda r: r.band(d), "Trocando banda"))
+        self.st_mode = Stepper("Modo", lambda d: self._cmd(lambda r: r.mode(d), "Trocando modo"))
+        self.st_step = Stepper("Passo", lambda d: self._cmd(lambda r: r.step(d)))
+        self.st_bw = Stepper("Filtro", lambda d: self._cmd(lambda r: r.bandwidth(d)))
+        self.st_agc = Stepper("AGC/Atten", lambda d: self._cmd(lambda r: r.agc(d)))
+        for s in (self.st_band, self.st_mode, self.st_step, self.st_bw, self.st_agc):
+            ctr.addWidget(s)
+
+        vol = QtWidgets.QFrame(objectName="card")
+        vl = QtWidgets.QVBoxLayout(vol)
+        vl.setContentsMargins(10, 6, 10, 6)
+        vl.setSpacing(2)
+        self.vol_title = QtWidgets.QLabel("VOLUME", objectName="cardTitle")
+        self.vol_title.setAlignment(Qt.AlignCenter)
+        self.vol = QtWidgets.QSlider(Qt.Horizontal, minimum=0, maximum=63)
+        self.vol.setMinimumWidth(170)
+        self.vol.sliderReleased.connect(lambda: self._cmd(lambda r, v=self.vol.value(): r.set_volume(v)))
+        self.vol.valueChanged.connect(lambda v: self.vol_title.setText(f"VOLUME  {v}"))
+        vl.addWidget(self.vol_title)
+        vl.addWidget(self.vol)
+        ctr.addWidget(vol, 1)
+
+        tun = QtWidgets.QFrame(objectName="card")
+        tl = QtWidgets.QVBoxLayout(tun)
+        tl.setContentsMargins(8, 6, 8, 6)
+        tl.setSpacing(2)
+        tt = QtWidgets.QLabel("SINTONIA", objectName="cardTitle")
+        tt.setAlignment(Qt.AlignCenter)
+        trow = QtWidgets.QHBoxLayout()
+        for txt, n in (("«", -10), ("‹", -1), ("›", 1), ("»", 10)):
+            b = QtWidgets.QToolButton(text=txt)
+            b.setAutoRepeat(True)
+            b.setAutoRepeatInterval(120)
+            b.clicked.connect(lambda _=False, n=n: self._queue_rotation(n))
+            trow.addWidget(b)
+        tl.addWidget(tt)
+        tl.addLayout(trow)
+        ctr.addWidget(tun)
+        root.addLayout(ctr)
+
+        # ---- espectro + waterfall
+        spec_card = QtWidgets.QFrame(objectName="panel")
+        sl = QtWidgets.QVBoxLayout(spec_card)
+        sl.setContentsMargins(10, 8, 10, 8)
+        sl.setSpacing(6)
+        bar = QtWidgets.QHBoxLayout()
+        title = QtWidgets.QLabel("ESPECTRO DE ÁUDIO  ·  WATERFALL", objectName="section")
+        bar.addWidget(title)
+        bar.addSpacing(16)
+        bar.addWidget(QtWidgets.QLabel("Entrada:"))
+        self.dev_combo = QtWidgets.QComboBox()
+        self.dev_combo.setMinimumWidth(210)
+        for idx, name in AudioEngine.inputs():
+            self.dev_combo.addItem(name, idx)
+        self.dev_combo.currentIndexChanged.connect(lambda _: self._start_audio())
+        bar.addWidget(self.dev_combo)
+        bar.addWidget(QtWidgets.QLabel("Largura:"))
+        self.span_combo = QtWidgets.QComboBox()
+        for s in ("3 kHz", "4 kHz", "6 kHz", "12 kHz"):
+            self.span_combo.addItem(s, int(s.split()[0]) * 1000)
+        self.span_combo.setCurrentIndex(int(self.settings.value("span", 0)))
+        self.span_combo.currentIndexChanged.connect(lambda _: self._dsp_reset())
+        bar.addWidget(self.span_combo)
+        bar.addWidget(QtWidgets.QLabel("Cores:"))
+        self.cmap_combo = QtWidgets.QComboBox()
+        self.cmap_combo.addItems(["turbo", "inferno", "viridis", "plasma", "magma", "CET-L8", "CET-L16"])
+        self.cmap_combo.setCurrentText(self.settings.value("cmap", "turbo"))
+        self.cmap_combo.currentTextChanged.connect(self._apply_cmap)
+        bar.addWidget(self.cmap_combo)
+        bar.addWidget(QtWidgets.QLabel("Nível"))
+        self.lvl = QtWidgets.QSlider(Qt.Horizontal, minimum=-30, maximum=30, value=int(self.settings.value("lvl", 0)))
+        self.lvl.setFixedWidth(90)
+        bar.addWidget(self.lvl)
+        bar.addWidget(QtWidgets.QLabel("Contraste"))
+        self.rng = QtWidgets.QSlider(Qt.Horizontal, minimum=15, maximum=90, value=int(self.settings.value("rng", 45)))
+        self.rng.setFixedWidth(90)
+        self.rng.setInvertedAppearance(True)
+        bar.addWidget(self.rng)
+        bar.addStretch(1)
+        self.cursor_label = QtWidgets.QLabel("", objectName="cursor")
+        bar.addWidget(self.cursor_label)
+        sl.addLayout(bar)
+
+        self.gw = WheelGraphics(self._wheel)
+        self.gw.setBackground(PANEL)
+        self.gw.ci.layout.setSpacing(0)
+        self.axis = RFAxis(self)
+        self.spec_plot = self.gw.addPlot(row=0, col=0)
+        self.spec_plot.setMouseEnabled(False, False)
+        self.spec_plot.hideButtons()
+        self.spec_plot.showGrid(x=True, y=True, alpha=0.12)
+        self.spec_plot.getAxis("left").setWidth(44)
+        self.spec_plot.getAxis("bottom").setStyle(showValues=False)
+        self.spec_plot.setLabel("left", "dB")
+        fill = QtGui.QLinearGradient(0, 0, 0, 1)
+        fill.setCoordinateMode(QtGui.QGradient.ObjectBoundingMode)
+        fill.setColorAt(0, QtGui.QColor(56, 189, 248, 120))
+        fill.setColorAt(1, QtGui.QColor(56, 189, 248, 5))
+        self.spec_curve = self.spec_plot.plot(pen=pg.mkPen(ACCENT, width=1.6), fillLevel=-200,
+                                              brush=QtGui.QBrush(fill))
+        self.peak_curve = self.spec_plot.plot(pen=pg.mkPen((251, 191, 36, 150), width=1))
+        self.passband = pg.LinearRegionItem([0, 3000], movable=False,
+                                            brush=pg.mkBrush(94, 234, 212, 18),
+                                            pen=pg.mkPen((94, 234, 212, 70)))
+        self.spec_plot.addItem(self.passband)
+        self.vline = pg.InfiniteLine(angle=90, pen=pg.mkPen((255, 255, 255, 90), style=Qt.DashLine))
+        self.spec_plot.addItem(self.vline, ignoreBounds=True)
+
+        self.wf_plot = self.gw.addPlot(row=1, col=0, axisItems={"bottom": self.axis})
+        self.wf_plot.setMouseEnabled(False, False)
+        self.wf_plot.hideButtons()
+        self.wf_plot.getAxis("left").setWidth(44)
+        self.wf_plot.getAxis("left").setStyle(showValues=False)
+        self.wf_plot.invertY(True)
+        self.wf_plot.setXLink(self.spec_plot)
+        self.wf_img = pg.ImageItem()
+        self.wf_plot.addItem(self.wf_img)
+        self.vline2 = pg.InfiniteLine(angle=90, pen=pg.mkPen((255, 255, 255, 60), style=Qt.DashLine))
+        self.wf_plot.addItem(self.vline2, ignoreBounds=True)
+        self.gw.ci.layout.setRowStretchFactor(0, 2)
+        self.gw.ci.layout.setRowStretchFactor(1, 3)
+        self.gw.scene().sigMouseMoved.connect(self._mouse_moved)
+        sl.addWidget(self.gw, 1)
+        self.audio_hint = QtWidgets.QLabel("", objectName="hint")
+        self.audio_hint.setWordWrap(True)
+        self.audio_hint.hide()
+        sl.addWidget(self.audio_hint)
+        self._apply_cmap(self.cmap_combo.currentText())
+
+        # ---- abas
+        tabs = QtWidgets.QTabWidget()
+        tabs.addTab(self._tab_signal(), "Sinal")
+        tabs.addTab(self._tab_scan(), "Varredura RF")
+        tabs.addTab(self._tab_memories(), "Memórias")
+        tabs.addTab(self._tab_screen(), "Tela do rádio")
+        self.tabs = tabs
+
+        split = QtWidgets.QSplitter(Qt.Vertical)
+        split.addWidget(spec_card)
+        split.addWidget(tabs)
+        split.setStretchFactor(0, 4)
+        split.setStretchFactor(1, 1)
+        split.setSizes([640, 200])
+        tabs.setMinimumHeight(150)
+        root.addWidget(split, 1)
+
+        self.statusBar().showMessage("Iniciando…")
+
+    def _tab_signal(self):
+        w = pg.PlotWidget(background=PANEL)
+        w.setMouseEnabled(False, False)
+        w.hideButtons()
+        w.showGrid(x=True, y=True, alpha=0.12)
+        w.addLegend(offset=(10, 5))
+        w.setLabel("bottom", "segundos")
+        self.rssi_curve = w.plot(name="RSSI (dBµV)", pen=pg.mkPen(GREEN, width=2))
+        self.snr_curve = w.plot(name="SNR (dB)", pen=pg.mkPen(AMBER, width=2))
+        return w
+
+    def _tab_scan(self):
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(w)
+        side = QtWidgets.QFormLayout()
+        self.scan_start = QtWidgets.QDoubleSpinBox(decimals=1, minimum=100, maximum=30000, value=7000, suffix=" kHz")
+        self.scan_end = QtWidgets.QDoubleSpinBox(decimals=1, minimum=100, maximum=30000, value=7300, suffix=" kHz")
+        self.scan_step = QtWidgets.QComboBox()
+        self.scan_step.addItems(["1k", "5k", "10k"])
+        self.scan_step.setCurrentText("5k")
+        self.scan_btn = QtWidgets.QPushButton("Varrer", objectName="primary")
+        self.scan_btn.clicked.connect(self._scan_toggle)
+        use = QtWidgets.QPushButton("Usar banda atual")
+        use.clicked.connect(self._scan_use_band)
+        self.scan_info = QtWidgets.QLabel("Mede o sinal em cada passo.\n~1 s por ponto. Clique no\ngráfico para sintonizar.",
+                                          objectName="muted")
+        side.addRow("Início", self.scan_start)
+        side.addRow("Fim", self.scan_end)
+        side.addRow("Passo", self.scan_step)
+        side.addRow(use)
+        side.addRow(self.scan_btn)
+        side.addRow(self.scan_info)
+        lay.addLayout(side)
+        self.scan_plot = pg.PlotWidget(background=PANEL)
+        self.scan_plot.setMouseEnabled(False, False)
+        self.scan_plot.hideButtons()
+        self.scan_plot.showGrid(x=True, y=True, alpha=0.12)
+        self.scan_plot.setLabel("bottom", "kHz")
+        self.scan_plot.setLabel("left", "dBµV")
+        self.scan_bars = None
+        self.scan_snr = self.scan_plot.plot(pen=pg.mkPen(AMBER, width=1.5))
+        self.scan_marker = pg.InfiniteLine(angle=90, pen=pg.mkPen(DIGITS, width=1.5))
+        self.scan_plot.addItem(self.scan_marker, ignoreBounds=True)
+        self.scan_plot.scene().sigMouseClicked.connect(self._scan_click)
+        lay.addWidget(self.scan_plot, 1)
+        return w
+
+    def _tab_memories(self):
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        top = QtWidgets.QHBoxLayout()
+        b = QtWidgets.QPushButton("Ler memórias do rádio")
+        b.clicked.connect(lambda: self._cmd(lambda r: r.memories(), "Lendo memórias", tag="mem"))
+        top.addWidget(b)
+        top.addWidget(QtWidgets.QLabel("Duplo clique para sintonizar.", objectName="muted"))
+        top.addStretch(1)
+        lay.addLayout(top)
+        self.mem_table = QtWidgets.QTableWidget(0, 4)
+        self.mem_table.setHorizontalHeaderLabels(["#", "Banda", "Frequência", "Modo"])
+        self.mem_table.horizontalHeader().setStretchLastSection(True)
+        self.mem_table.verticalHeader().hide()
+        self.mem_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.mem_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.mem_table.cellDoubleClicked.connect(self._mem_go)
+        lay.addWidget(self.mem_table)
+        return w
+
+    def _tab_screen(self):
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(w)
+        col = QtWidgets.QVBoxLayout()
+        b = QtWidgets.QPushButton("Capturar tela")
+        b.clicked.connect(self._screenshot)
+        save = QtWidgets.QPushButton("Salvar PNG…")
+        save.clicked.connect(self._save_screen)
+        col.addWidget(b)
+        col.addWidget(save)
+        col.addStretch(1)
+        lay.addLayout(col)
+        self.screen_label = QtWidgets.QLabel("A captura leva alguns segundos.", objectName="muted")
+        self.screen_label.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.screen_label, 1)
+        self.screen_pix = None
+        return w
+
+    def _apply_style(self):
+        self.setStyleSheet(f"""
+        QMainWindow, QWidget {{ background: {BG}; color: {TEXT}; font-size: 13px; }}
+        QFrame#header {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #0f1a2b, stop:1 #111827);
+                         border: 1px solid {BORDER}; border-radius: 14px; }}
+        QFrame#header QWidget {{ background: transparent; }}
+        QFrame#panel {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 12px; }}
+        QFrame#panel QLabel {{ background: transparent; }}
+        QFrame#card {{ background: {PANEL2}; border: 1px solid {BORDER}; border-radius: 10px; }}
+        QFrame#card QLabel {{ background: transparent; }}
+        QLabel#cardTitle {{ color: {MUTED}; font-size: 10px; font-weight: 600; letter-spacing: 1px; }}
+        QLabel#cardValue {{ color: {TEXT}; font-size: 15px; font-weight: 600; }}
+        QLabel#section {{ color: {MUTED}; font-size: 11px; font-weight: 700; letter-spacing: 1px; }}
+        QLabel#unit {{ color: {MUTED}; font-size: 22px; padding-bottom: 14px; }}
+        QLabel#badge {{ background: #1e293b; color: {TEXT}; border-radius: 6px; padding: 2px 10px;
+                        font-weight: 700; }}
+        QLabel#badgeAccent {{ background: #0c4a6e; color: #bae6fd; border-radius: 6px; padding: 2px 10px;
+                              font-weight: 700; }}
+        QLabel#conn {{ color: {MUTED}; font-size: 12px; }}
+        QLabel#stat {{ color: {TEXT}; font-size: 13px; }}
+        QLabel#busy {{ color: {AMBER}; font-size: 12px; }}
+        QLabel#cursor {{ color: {DIGITS}; font-family: Menlo; }}
+        QLabel#muted {{ color: {MUTED}; }}
+        QLabel#hint {{ color: {AMBER}; background: #2a2110; border-radius: 6px; padding: 6px 10px; }}
+        QToolButton {{ background: #1e293b; border: 1px solid {BORDER}; border-radius: 6px;
+                       padding: 3px 9px; color: {TEXT}; font-size: 14px; }}
+        QToolButton:hover {{ background: #26354f; }}
+        QToolButton:pressed {{ background: {ACCENT}; color: #00121c; }}
+        QPushButton {{ background: #1e293b; border: 1px solid {BORDER}; border-radius: 7px;
+                       padding: 6px 14px; color: {TEXT}; }}
+        QPushButton:hover {{ background: #26354f; }}
+        QPushButton#primary {{ background: #0369a1; border-color: #0284c7; color: white; font-weight: 600; }}
+        QPushButton#primary:hover {{ background: #0284c7; }}
+        QLineEdit, QComboBox, QDoubleSpinBox {{ background: #0d1422; border: 1px solid {BORDER};
+                       border-radius: 6px; padding: 4px 8px; color: {TEXT}; }}
+        QComboBox QAbstractItemView {{ background: {PANEL2}; selection-background-color: #0369a1; }}
+        QSlider::groove:horizontal {{ height: 4px; background: #24324a; border-radius: 2px; }}
+        QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
+        QSlider::handle:horizontal {{ background: white; width: 14px; margin: -6px 0; border-radius: 7px; }}
+        QTabWidget::pane {{ border: 1px solid {BORDER}; border-radius: 10px; background: {PANEL}; top: -1px; }}
+        QTabWidget > QWidget > QWidget {{ background: {PANEL}; }}
+        QTabBar::tab {{ background: transparent; color: {MUTED}; padding: 7px 16px; }}
+        QTabBar::tab:selected {{ color: {TEXT}; border-bottom: 2px solid {ACCENT}; }}
+        QTableWidget {{ background: {PANEL}; gridline-color: {BORDER}; border: none; }}
+        QHeaderView::section {{ background: {PANEL2}; color: {MUTED}; border: none; padding: 4px; }}
+        QStatusBar {{ color: {MUTED}; }}
+        QSplitter::handle {{ background: {BG}; height: 8px; }}
+        """)
+
+    def _apply_cmap(self, name):
+        try:
+            cmap = pg.colormap.get(name)
+        except Exception:
+            cmap = pg.colormap.get("inferno")
+        self.wf_img.setColorMap(cmap)
+        self.settings.setValue("cmap", name)
+
+    # -------------------------------------------------------------- worker
+    def _connect_worker(self):
+        w = self.worker
+        w.status.connect(self._on_status)
+        w.connected.connect(self._on_connected)
+        w.disconnected.connect(self._on_disconnected)
+        w.busy.connect(self._on_busy)
+        w.error.connect(lambda m: self.statusBar().showMessage(f"⚠︎ {m}", 8000))
+        w.result.connect(self._on_result)
+        w.scan_point.connect(self._on_scan_point)
+
+    def _cmd(self, fn, label="", tag=""):
+        self.worker.submit(fn, tag, label)
+
+    def _on_connected(self, port):
+        self.conn_badge.setText(f"● conectado  {os.path.basename(port)}")
+        self.conn_badge.setStyleSheet(f"color: {GREEN};")
+        self.statusBar().showMessage("Rádio conectado", 4000)
+
+    def _on_disconnected(self, msg):
+        self.conn_badge.setText("● desconectado: procurando…")
+        self.conn_badge.setStyleSheet(f"color: {RED};")
+        self.statusBar().showMessage(msg)
+
+    def _on_busy(self, label):
+        self._busy = label
+        self.busy_label.setText(f"⏳ {label}…" if label else "")
+        if not label and self.scan_btn.text() == "Parar":
+            self.scan_btn.setText("Varrer")
+
+    def _on_status(self, st: Status):
+        prev = self.last
+        self.last = st
+        if st.mode == "FM":
+            self.lcd.display(f"{st.hz / 1e6:.2f}")
+            self.unit.setText("MHz")
+        elif st.mode in ("LSB", "USB"):
+            self.lcd.display(f"{st.hz / 1e3:.3f}")
+            self.unit.setText("kHz")
+        else:
+            self.lcd.display(f"{st.frequency}")
+            self.unit.setText("kHz")
+        self.band_badge.setText(st.band)
+        self.mode_badge.setText(st.mode)
+        self.st_band.set(st.band)
+        self.st_mode.set(st.mode)
+        self.st_step.set(st.step)
+        self.st_bw.set(st.bandwidth)
+        self.st_agc.set("AGC" if st.agc == 0 else f"{st.agc}")
+        if not self.vol.isSliderDown():
+            self.vol.blockSignals(True)
+            self.vol.setValue(st.volume)
+            self.vol.blockSignals(False)
+            self.vol_title.setText(f"VOLUME  {st.volume}")
+        self.smeter.set_value(st.rssi)
+        self.snr_label.setText(f"SNR  <b>{st.snr}</b> dB")
+        pct = max(0, min(100, round((st.voltage - 3.3) / (4.15 - 3.3) * 100)))
+        plug = "  ⚡︎" if st.voltage > 4.25 else ""
+        self.bat_label.setText(f"Bateria  <b>{st.voltage:.2f} V</b>  ({pct}%){plug}")
+
+        t = time.monotonic() - self.t0
+        self.hist.append((t, st.rssi, st.snr))
+        h = np.array(self.hist)
+        self.rssi_curve.setData(h[:, 0] - t, h[:, 1])
+        self.snr_curve.setData(h[:, 0] - t, h[:, 2])
+
+        if prev is None or prev.mode != st.mode:
+            self._dsp_reset()
+        if prev is None or prev.hz != st.hz or prev.mode != st.mode:
+            self.axis.picture = None
+            self.axis.update()
+            self.scan_marker.setValue(st.hz / 1e3)
+        self._update_passband(st)
+
+    def _update_passband(self, st: Status):
+        try:
+            bw = float(st.bandwidth.lower().rstrip("k")) * (1000 if st.bandwidth.lower().endswith("k") else 1)
+        except ValueError:
+            bw = 3000
+        if st.mode == "USB":
+            self.passband.setRegion([0, bw])
+            self.passband.show()
+        elif st.mode == "LSB":
+            self.passband.setRegion([-bw, 0])
+            self.passband.show()
+        elif st.mode == "AM":
+            self.passband.setRegion([0, bw / 2])
+            self.passband.show()
+        else:
+            self.passband.hide()
+
+    def _on_result(self, tag, res):
+        if tag == "mem":
+            self.mem_table.setRowCount(0)
+            for line in res:
+                parts = line.lstrip("#").split(",")
+                if len(parts) < 4:
+                    continue
+                slot, band, hz, mode = parts[:4]
+                hz = int(hz)
+                r = self.mem_table.rowCount()
+                self.mem_table.insertRow(r)
+                txt = f"{hz / 1e6:.2f} MHz" if mode == "FM" else f"{hz / 1e3:.3f} kHz"
+                for c, v in enumerate((slot, band, txt, mode)):
+                    it = QtWidgets.QTableWidgetItem(v)
+                    it.setData(Qt.UserRole, (band, hz, mode))
+                    self.mem_table.setItem(r, c, it)
+            self.statusBar().showMessage(f"{len(res)} memórias lidas", 4000)
+        elif tag == "shot":
+            pix = QtGui.QPixmap(res)
+            if pix.isNull():
+                png = res + ".png"
+                subprocess.run(["sips", "-s", "format", "png", res, "--out", png], capture_output=True)
+                pix = QtGui.QPixmap(png)
+            self.screen_pix = pix
+            self.screen_label.setPixmap(pix.scaled(pix.width() * 1.2, pix.height() * 1.2,
+                                                   Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        elif tag == "scan":
+            self.scan_btn.setText("Varrer")
+            self.statusBar().showMessage(f"Varredura concluída: {len(res)} pontos", 6000)
+
+    # -------------------------------------------------------------- sintonia
+    def _queue_rotation(self, n):
+        self._pending_rot += n
+        if not self.rot_timer.isActive():
+            self.rot_timer.start()
+
+    def _flush_rotation(self):
+        n, self._pending_rot = self._pending_rot, 0
+        if n:
+            self._cmd(lambda r, n=n: r.rotate(n))
+
+    def _wheel(self, ev):
+        dy = ev.angleDelta().y() or ev.angleDelta().x()
+        self._wacc += dy / 120
+        n = int(self._wacc)
+        if n:
+            self._wacc -= n
+            mult = 10 if ev.modifiers() & Qt.ShiftModifier else 1
+            self._queue_rotation(n * mult)
+
+    def eventFilter(self, obj, ev):
+        if obj is self.lcd and ev.type() == QtCore.QEvent.Wheel:
+            self._wheel(ev)
+            return True
+        return super().eventFilter(obj, ev)
+
+    def _goto_freq(self):
+        text = self.freq_edit.text().strip()
+        if not text:
+            return
+        try:
+            hz = parse_freq(text)
+        except ValueError as e:
+            self.statusBar().showMessage(str(e), 5000)
+            return
+        self._cmd(lambda r: r.tune(hz), f"Sintonizando {hz / 1e3:.3f} kHz")
+        self.freq_edit.clear()
+
+    def _setup_shortcuts(self):
+        def sc(key, fn):
+            QtGui.QShortcut(QtGui.QKeySequence(key), self, activated=fn)
+        sc(Qt.Key_Right, lambda: self._queue_rotation(1))
+        sc(Qt.Key_Left, lambda: self._queue_rotation(-1))
+        sc(Qt.Key_Up, lambda: self._queue_rotation(10))
+        sc(Qt.Key_Down, lambda: self._queue_rotation(-10))
+        sc(Qt.Key_PageUp, lambda: self._cmd(lambda r: r.band(1)))
+        sc(Qt.Key_PageDown, lambda: self._cmd(lambda r: r.band(-1)))
+
+    # -------------------------------------------------------------- áudio/DSP
+    def _start_audio(self):
+        self.dsp_timer.stop()
+        idx = self.dev_combo.currentData()
+        if idx is None:
+            saved = self.settings.value("audio_dev")
+            names = [self.dev_combo.itemText(i) for i in range(self.dev_combo.count())]
+            pick = names.index(saved) if saved in names else next(
+                (i for i, n in enumerate(names) if "USB" in n.upper()), 0)
+            if not names:
+                self._show_hint("Nenhuma entrada de áudio encontrada.")
+                return
+            self.dev_combo.blockSignals(True)
+            self.dev_combo.setCurrentIndex(pick)
+            self.dev_combo.blockSignals(False)
+            idx = self.dev_combo.currentData()
+        try:
+            self.audio.start(idx)
+        except Exception as e:  # noqa: BLE001
+            self._show_hint(f"Não consegui abrir a entrada de áudio: {e}")
+            return
+        self.settings.setValue("audio_dev", self.dev_combo.currentText())
+        self._silent_since = time.monotonic()
+        self._dsp_reset()
+        self.dsp_timer.start()
+
+    def _show_hint(self, text):
+        if text:
+            self.audio_hint.setText(text)
+            self.audio_hint.show()
+        else:
+            self.audio_hint.hide()
+
+    def _dsp_reset(self):
+        self.settings.setValue("span", self.span_combo.currentIndex())
+        self.win = np.hanning(self.FFT_N).astype(np.float32)
+        self.spec = None
+        self.peak = None
+        self.floor = None
+        self.wf = None
+
+    def _dsp_tick(self):
+        x, w = self.audio.latest(self.FFT_N)
+        if w == self._last_w:
+            return
+        self._last_w = w
+
+        amp = float(np.max(np.abs(x[-4096:])))
+        if amp < 1e-7:
+            if self._silent_since and time.monotonic() - self._silent_since > 3:
+                self._show_hint("Sem áudio na entrada. Se for o primeiro uso, permita o Microfone em "
+                                "Ajustes do Sistema › Privacidade e Segurança › Microfone e reabra o app. "
+                                "Para o melhor waterfall, ligue a saída de fone do rádio numa placa de som USB.")
+        else:
+            self._silent_since = time.monotonic()
+            self._show_hint("")
+
+        sr = self.audio.sr
+        X = np.fft.rfft(x * self.win)
+        db = 20 * np.log10(np.abs(X) / (self.win.sum() / 2) + 1e-12)
+        res = sr / self.FFT_N
+        span = self.span_combo.currentData()
+        nb = min(len(db), int(span / res))
+        db = db[:nb]
+        dec = max(1, nb // 1024)
+        if dec > 1:
+            nb = nb // dec * dec
+            db = db[:nb].reshape(-1, dec).max(axis=1)
+        bin_hz = res * dec
+        freqs = np.arange(len(db)) * bin_hz
+
+        lsb = self.last is not None and self.last.mode == "LSB"
+        if lsb:
+            xs = -freqs[::-1]
+            db = db[::-1]
+        else:
+            xs = freqs
+
+        if self.spec is None or len(self.spec) != len(db):
+            self.spec = db.copy()
+            self.peak = db.copy()
+            self.wf = np.full((self.WF_ROWS, len(db)), -300, np.float32)
+            x0 = xs[0] - bin_hz / 2
+            self.wf_img.setImage(self.wf, autoLevels=False, levels=(-120, -60))
+            self.wf_img.setRect(QtCore.QRectF(x0, 0, bin_hz * len(db), self.WF_ROWS))
+            self.spec_plot.setXRange(xs[0], xs[-1], padding=0)
+            self.wf_plot.setYRange(0, self.WF_ROWS, padding=0)
+        self.spec = 0.55 * self.spec + 0.45 * db
+        self.peak = np.maximum(self.peak - 0.35, self.spec)
+
+        fl = float(np.percentile(db, 30))
+        self.floor = fl if self.floor is None else 0.95 * self.floor + 0.05 * fl
+        lo = self.floor - 6 + self.lvl.value()
+        hi = lo + self.rng.value()
+        self.settings.setValue("lvl", self.lvl.value())
+        self.settings.setValue("rng", self.rng.value())
+
+        self.spec_curve.setData(xs, self.spec)
+        self.peak_curve.setData(xs, self.peak)
+        self.spec_plot.setYRange(lo - 6, hi + 18, padding=0)
+        self.spec_curve.setFillLevel(lo - 6)
+
+        self.wf = np.roll(self.wf, 1, axis=0)
+        self.wf[0] = db
+        self.wf_img.setImage(self.wf, autoLevels=False, levels=(lo, hi))
+
+    def _mouse_moved(self, pos):
+        vb = self.spec_plot.vb
+        if not (self.spec_plot.sceneBoundingRect().contains(pos) or self.wf_plot.sceneBoundingRect().contains(pos)):
+            self.cursor_label.setText("")
+            return
+        x = vb.mapSceneToView(pos).x()
+        self.vline.setValue(x)
+        self.vline2.setValue(x)
+        st = self.last
+        if st and st.mode in ("USB", "LSB"):
+            self.cursor_label.setText(f"{(st.hz + x) / 1e3:.3f} kHz   ({abs(x):.0f} Hz de áudio)")
+        else:
+            self.cursor_label.setText(f"{abs(x):.0f} Hz de áudio")
+
+    # -------------------------------------------------------------- varredura
+    def _scan_use_band(self):
+        st = self.last
+        if not st:
+            return
+        known = {"160M": (1800, 2000), "80M": (3500, 4000), "60M": (5250, 5450), "49M": (5800, 6300),
+                 "40M": (7000, 7300), "41M": (7200, 7500), "31M": (9400, 9900), "30M": (10100, 10150),
+                 "25M": (11600, 12100), "22M": (13570, 13870), "20M": (14000, 14350), "19M": (15100, 15800),
+                 "17M": (18068, 18168), "16M": (17480, 17900), "15M": (21000, 21450), "13M": (21450, 21850),
+                 "12M": (24890, 24990), "11M": (25600, 26100), "CB": (26965, 27405), "10M": (28000, 29700)}
+        lo, hi = known.get(st.band.upper(), (st.hz / 1e3 - 150, st.hz / 1e3 + 150))
+        self.scan_start.setValue(lo)
+        self.scan_end.setValue(hi)
+
+    def _scan_toggle(self):
+        if self.scan_btn.text() == "Parar":
+            self.worker.cancel.set()
+            return
+        a, b = self.scan_start.value() * 1000, self.scan_end.value() * 1000
+        if b <= a:
+            self.statusBar().showMessage("O fim da varredura precisa ser maior que o início", 5000)
+            return
+        step = self.scan_step.currentText()
+        self.scan_pts = []
+        self._draw_scan([])
+        self.scan_btn.setText("Parar")
+        self.scan_plot.setXRange(a / 1e3, b / 1e3)
+        w = self.worker
+        self._cmd(lambda r: do_scan(r, int(a), int(b), step, w.scan_point.emit, w.cancel),
+                  "Varrendo a banda", tag="scan")
+
+    def _on_scan_point(self, pts):
+        self.scan_pts = pts
+        self._draw_scan(pts)
+
+    def _draw_scan(self, pts):
+        if self.scan_bars is not None:
+            self.scan_plot.removeItem(self.scan_bars)
+            self.scan_bars = None
+        if not pts:
+            self.scan_snr.setData([], [])
+            return
+        a = np.array(pts, float)
+        khz = a[:, 0] / 1e3
+        width = (khz[1] - khz[0]) * 0.8 if len(khz) > 1 else 1
+        brushes = [pg.mkBrush(QtGui.QColor.fromHsvF(max(0.0, 0.55 - min(r, 60) / 60 * 0.55), 0.85, 0.95))
+                   for r in a[:, 1]]
+        self.scan_bars = pg.BarGraphItem(x=khz, height=a[:, 1], width=width, brushes=brushes, pen=None)
+        self.scan_plot.addItem(self.scan_bars)
+        self.scan_snr.setData(khz, a[:, 2])
+
+    def _scan_click(self, ev):
+        if not self.scan_pts or self.scan_btn.text() == "Parar":
+            return
+        pos = self.scan_plot.plotItem.vb.mapSceneToView(ev.scenePos())
+        hzs = np.array([p[0] for p in self.scan_pts])
+        hz = int(hzs[np.argmin(np.abs(hzs - pos.x() * 1000))])
+        self._cmd(lambda r: r.tune(hz), f"Sintonizando {hz / 1e3:.3f} kHz")
+
+    # -------------------------------------------------------------- memórias / tela
+    def _mem_go(self, row, col):
+        band, hz, mode = self.mem_table.item(row, 0).data(Qt.UserRole)
+        self._cmd(lambda r: do_goto_memory(r, band, hz, mode), f"Indo para memória {row + 1}")
+
+    def _screenshot(self):
+        path = os.path.join(tempfile.gettempdir(), "ats-mini-screen.bmp")
+        self.screen_label.setText("Capturando…")
+        self._cmd(lambda r: r.screenshot(path), "Capturando a tela", tag="shot")
+
+    def _save_screen(self):
+        if not self.screen_pix:
+            return
+        fn, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Salvar tela", os.path.expanduser(time.strftime("~/Desktop/ats-mini-%Y%m%d-%H%M%S.png")),
+            "PNG (*.png)")
+        if fn:
+            self.screen_pix.save(fn, "PNG")
+
+    # --------------------------------------------------------------
+    def closeEvent(self, ev):
+        self.settings.setValue("geometry", self.saveGeometry())
+        self.dsp_timer.stop()
+        self.audio.stop()
+        self.worker.stop()
+        super().closeEvent(ev)
+
+
+def make_icon() -> QtGui.QIcon:
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.png")
+    return QtGui.QIcon(path) if os.path.exists(path) else QtGui.QIcon()
+
+
+def main():
+    QtWidgets.QApplication.setApplicationName(APP_NAME)
+    app = QtWidgets.QApplication(sys.argv)
+    app.setWindowIcon(make_icon())
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
