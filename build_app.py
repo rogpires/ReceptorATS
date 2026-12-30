@@ -124,7 +124,6 @@ def install_runtime():
 
 
 def build_app():
-    py = os.path.join(RUNTIME, ".venv", "bin", "python")
     os.makedirs(os.path.dirname(APP), exist_ok=True)
     shutil.rmtree(APP, ignore_errors=True)
     macos = os.path.join(APP, "Contents", "MacOS")
@@ -132,13 +131,9 @@ def build_app():
     os.makedirs(macos)
     os.makedirs(res)
     launcher = os.path.join(macos, "ats-mini-control")
-    with open(launcher, "w") as f:
-        f.write(f"""#!/bin/bash
-# Abre o ATS Mini Control (cópia instalada a partir de {ROOT})
-LOG="$HOME/Library/Logs/ATSMiniControl.log"
-exec "{py}" "{os.path.join(RUNTIME, 'ats_gui.py')}" >>"$LOG" 2>&1
-""")
-    os.chmod(launcher, 0o755)
+    # lançador nativo: pede o microfone em nome do app e roda o Python como filho
+    subprocess.run(["clang", "-fobjc-arc", "-O2", "-framework", "Foundation", "-framework", "AVFoundation",
+                    os.path.join(ROOT, "launcher.m"), "-o", launcher], check=True)
     build_icns(ICON_PNG, os.path.join(res, "AppIcon.icns"))
     with open(os.path.join(APP, "Contents", "Info.plist"), "wb") as f:
         plistlib.dump({

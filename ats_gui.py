@@ -25,7 +25,7 @@ import sounddevice as sd
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
 
-from ats_mini import ATSMini, Status, parse_freq
+from ats_mini import ATSMini, Status, parse_freq, step_hz
 
 APP_NAME = "ATS Mini Control"
 pg.setConfigOptions(imageAxisOrder="row-major", antialias=True)
@@ -598,6 +598,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.gw.ci.layout.setRowStretchFactor(0, 2)
         self.gw.ci.layout.setRowStretchFactor(1, 3)
         self.gw.scene().sigMouseMoved.connect(self._mouse_moved)
+        self.gw.scene().sigMouseClicked.connect(self._spectrum_click)
+        self.gw.setCursor(Qt.CrossCursor)
         sl.addWidget(self.gw, 1)
         self.audio_hint = QtWidgets.QLabel("", objectName="hint")
         self.audio_hint.setWordWrap(True)
@@ -834,6 +836,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         if prev is None or prev.mode != st.mode:
             self._dsp_reset()
+        if prev is not None and prev.mode == st.mode and prev.hz != st.hz:
+            self._shift_waterfall(st.hz - prev.hz)
         if prev is None or prev.hz != st.hz or prev.mode != st.mode:
             self.axis.picture = None
             self.axis.update()
@@ -1004,6 +1008,7 @@ class MainWindow(QtWidgets.QMainWindow):
             nb = nb // dec * dec
             db = db[:nb].reshape(-1, dec).max(axis=1)
         bin_hz = res * dec
+        self.bin_hz = bin_hz
         freqs = np.arange(len(db)) * bin_hz
 
         lsb = self.last is not None and self.last.mode == "LSB"
@@ -1051,9 +1056,50 @@ class MainWindow(QtWidgets.QMainWindow):
         self.vline2.setValue(x)
         st = self.last
         if st and st.mode in ("USB", "LSB"):
-            self.cursor_label.setText(f"{(st.hz + x) / 1e3:.3f} kHz   ({abs(x):.0f} Hz de áudio)")
+            self.cursor_label.setText(f"{(st.hz + x) / 1e3:.3f} kHz   ({abs(x):.0f} Hz de áudio)  ·  clique para sintonizar")
         else:
             self.cursor_label.setText(f"{abs(x):.0f} Hz de áudio")
+
+    def _in_spectrum(self, pos):
+        return (self.spec_plot.sceneBoundingRect().contains(pos)
+                or self.wf_plot.sceneBoundingRect().contains(pos))
+
+    def _spectrum_click(self, ev):
+        """Clique no espectro/waterfall: sintoniza a frequência de RF do ponto clicado."""
+        if ev.button() != Qt.LeftButton or not self._in_spectrum(ev.scenePos()):
+            return
+        st = self.last
+        if st is None:
+            return
+        if st.mode not in ("USB", "LSB"):
+            self.statusBar().showMessage(
+                f"Clique para sintonizar funciona em LSB/USB (em {st.mode} o eixo é só áudio)", 5000)
+            return
+        x = self.spec_plot.vb.mapSceneToView(ev.scenePos()).x()
+        try:
+            step = step_hz(st)
+        except ValueError:
+            step = 50
+        step = min(step, 1000)
+        target = int(round((st.hz + x) / step) * step)
+        ev.accept()
+        self._cmd(lambda r: r.tune(target), f"Sintonizando {target / 1e3:.3f} kHz")
+
+    def _shift_waterfall(self, delta_hz):
+        """A sintonia mudou: desloca o histórico para os sinais ficarem no lugar certo."""
+        if self.wf is None or not getattr(self, "bin_hz", 0):
+            return
+        n = int(round(delta_hz / self.bin_hz))
+        if n == 0:
+            return
+        if abs(n) >= self.wf.shape[1]:
+            self.wf[:] = -300
+            return
+        self.wf = np.roll(self.wf, -n, axis=1)
+        if n > 0:
+            self.wf[:, -n:] = -300
+        else:
+            self.wf[:, :-n] = -300
 
     # -------------------------------------------------------------- varredura
     def _scan_use_band(self):
