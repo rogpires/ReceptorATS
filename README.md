@@ -14,6 +14,7 @@
   <img alt="Python" src="https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white">
   <img alt="Qt" src="https://img.shields.io/badge/UI-PySide6%20%2B%20pyqtgraph-41CD52?logo=qt&logoColor=white">
   <img alt="Firmware" src="https://img.shields.io/badge/firmware%20ATS--Mini-v2.27-orange">
+  <img alt="Licença MIT" src="https://img.shields.io/badge/licen%C3%A7a-MIT-blue">
 </p>
 
 <p align="center">
@@ -207,5 +208,9 @@ assets/          ícone e screenshot
 - [PySide6](https://doc.qt.io/qtforpython-6/), [pyqtgraph](https://www.pyqtgraph.org/), [python-sounddevice](https://python-sounddevice.readthedocs.io/), [pySerial](https://pyserial.readthedocs.io/)
 
 Este projeto não tem ligação oficial com os fabricantes do ATS Mini nem com os autores do firmware.
+
+## Licença
+
+[MIT](LICENSE): use, modifique e distribua à vontade, mantendo o aviso de copyright.
 
 73! 📻
