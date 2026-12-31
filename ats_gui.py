@@ -828,6 +828,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.web_btn.toggled.connect(self._web_toggle)
         web_row.addWidget(self.web_link)
         web_row.addWidget(self.web_btn)
+        self.web_row = web_row
         right.addLayout(web_row)
         self.busy_label = QtWidgets.QLabel("", objectName="busy")
         right.addWidget(self.busy_label, 0, Qt.AlignRight)
@@ -1023,14 +1024,13 @@ class MainWindow(QtWidgets.QMainWindow):
         gh = QtGui.QAction("Página do projeto no GitHub", self)
         gh.triggered.connect(lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl(REPO_URL)))
         help_menu.addAction(gh)
-        # atalhos visíveis no rodapé
+        # atalhos visíveis no topo, ao lado do botão Web
         for text, tip, fn in (("⚙︎ Ajustes", "Ajustes (⌘,)", self.show_settings),
                               ("ⓘ Sobre", f"Sobre o {APP_NAME}", self.show_about)):
-            b = QtWidgets.QToolButton(text=text)
+            b = QtWidgets.QPushButton(text)
             b.setToolTip(tip)
-            b.setStyleSheet("font-size: 12px; padding: 2px 8px;")
             b.clicked.connect(fn)
-            self.statusBar().addPermanentWidget(b)
+            self.web_row.addWidget(b)
 
     def show_settings(self):
         if getattr(self, "_settings_dlg", None) is None:

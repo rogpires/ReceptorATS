@@ -119,8 +119,8 @@ Cuidados:
 
 ## Ajustes e Sobre
 
-- **Ajustes** (⌘, ou o botão **⚙︎ Ajustes** no rodapé): tema, cores do waterfall, conexão USB/Wi-Fi e endereço do rádio, controle pelo navegador e porta, seu indicativo e se o FT8 abre em janela separada. Tudo vale na hora e fica salvo.
-- **Sobre** (menu do app ou **ⓘ Sobre** no rodapé): versão do app, firmware e bateria do rádio conectado, créditos e licença.
+- **Ajustes** (⌘, ou o botão **⚙︎ Ajustes** no topo): tema, cores do waterfall, conexão USB/Wi-Fi e endereço do rádio, controle pelo navegador e porta, seu indicativo e se o FT8 abre em janela separada. Tudo vale na hora e fica salvo.
+- **Sobre** (menu do app ou **ⓘ Sobre** no topo): versão do app, firmware e bateria do rádio conectado, créditos e licença.
 
 ## Decodificador FT8
 
