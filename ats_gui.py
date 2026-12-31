@@ -22,6 +22,7 @@ import numpy as np
 import pyqtgraph as pg
 import serial
 import sounddevice as sd
+import PySide6
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
 
@@ -32,18 +33,54 @@ import ft8
 APP_NAME = "ATS Mini Control"
 pg.setConfigOptions(imageAxisOrder="row-major", antialias=True)
 
-# ---------- cores ----------
-BG = "#0a0e16"
-PANEL = "#111827"
-PANEL2 = "#161f31"
-BORDER = "#22304a"
-TEXT = "#d8e2f0"
-MUTED = "#7b8aa5"
-ACCENT = "#38bdf8"
-DIGITS = "#5eead4"
-AMBER = "#fbbf24"
-RED = "#f87171"
-GREEN = "#4ade80"
+# ---------- cores e temas ----------
+APP_VERSION = "1.3.0"
+REPO_URL = "https://github.com/rogpires/ReceptorATS"
+
+THEMES = {
+    "Noite azul": dict(
+        BG="#0a0e16", PANEL="#111827", PANEL2="#161f31", BORDER="#22304a", TEXT="#d8e2f0", MUTED="#7b8aa5",
+        ACCENT="#38bdf8", DIGITS="#5eead4", AMBER="#fbbf24", RED="#f87171", GREEN="#4ade80",
+        HEADER_A="#0f1a2b", BTN="#1e293b", BTN_HOVER="#26354f", PRIMARY="#0369a1", PRIMARY_HOVER="#0284c7",
+        INPUT="#0d1422", GROOVE="#24324a", HINT_BG="#2a2110", BADGE_ACC_BG="#0c4a6e", BADGE_ACC_FG="#bae6fd",
+        ON_ACCENT="#00121c", GLOW=(94, 234, 212, 150)),
+    "Grafite": dict(
+        BG="#0c0c0e", PANEL="#161618", PANEL2="#1e1e21", BORDER="#2f2f34", TEXT="#e4e4e7", MUTED="#8b8b94",
+        ACCENT="#fb923c", DIGITS="#f4f4f5", AMBER="#fbbf24", RED="#f87171", GREEN="#4ade80",
+        HEADER_A="#1c1c20", BTN="#26262b", BTN_HOVER="#323238", PRIMARY="#c2410c", PRIMARY_HOVER="#ea580c",
+        INPUT="#101012", GROOVE="#2f2f34", HINT_BG="#2a1d10", BADGE_ACC_BG="#7c2d12", BADGE_ACC_FG="#fed7aa",
+        ON_ACCENT="#1a0a00", GLOW=(244, 244, 245, 80)),
+    "Âmbar vintage": dict(
+        BG="#0e0a05", PANEL="#17110a", PANEL2="#1f170d", BORDER="#3a2b16", TEXT="#f3e3c3", MUTED="#a68a5b",
+        ACCENT="#f59e0b", DIGITS="#ffb84d", AMBER="#fcd34d", RED="#f87171", GREEN="#a3e635",
+        HEADER_A="#22180b", BTN="#2a1f10", BTN_HOVER="#3a2a15", PRIMARY="#b45309", PRIMARY_HOVER="#d97706",
+        INPUT="#120d06", GROOVE="#3a2b16", HINT_BG="#2a1d08", BADGE_ACC_BG="#78350f", BADGE_ACC_FG="#fde68a",
+        ON_ACCENT="#1a0f00", GLOW=(255, 184, 77, 150)),
+    "Verde fósforo": dict(
+        BG="#030a05", PANEL="#07130b", PANEL2="#0b1b10", BORDER="#15361f", TEXT="#c6f6d5", MUTED="#5f9a72",
+        ACCENT="#22c55e", DIGITS="#4ade80", AMBER="#facc15", RED="#f87171", GREEN="#86efac",
+        HEADER_A="#0a1f12", BTN="#0e2416", BTN_HOVER="#15331f", PRIMARY="#15803d", PRIMARY_HOVER="#16a34a",
+        INPUT="#04100a", GROOVE="#15361f", HINT_BG="#1f2508", BADGE_ACC_BG="#14532d", BADGE_ACC_FG="#bbf7d0",
+        ON_ACCENT="#021006", GLOW=(74, 222, 128, 150)),
+    "Claro": dict(
+        BG="#eef2f7", PANEL="#ffffff", PANEL2="#f6f8fb", BORDER="#d5dde8", TEXT="#0f172a", MUTED="#5b6b82",
+        ACCENT="#0284c7", DIGITS="#0f766e", AMBER="#b45309", RED="#dc2626", GREEN="#15803d",
+        HEADER_A="#ffffff", BTN="#eef2f7", BTN_HOVER="#e2e8f0", PRIMARY="#0369a1", PRIMARY_HOVER="#0284c7",
+        INPUT="#ffffff", GROOVE="#d5dde8", HINT_BG="#fef3c7", BADGE_ACC_BG="#e0f2fe", BADGE_ACC_FG="#075985",
+        ON_ACCENT="#ffffff", GLOW=(15, 118, 110, 40)),
+}
+DEFAULT_THEME = "Noite azul"
+
+
+def set_theme(name):
+    """Troca as cores globais usadas pelos widgets e pelos gráficos."""
+    globals().update(THEMES.get(name, THEMES[DEFAULT_THEME]))
+    dark = QtGui.QColor(BG).lightness() < 128
+    globals()["HANDLE"] = "#ffffff" if dark else ACCENT
+    pg.setConfigOption("foreground", MUTED)
+
+
+set_theme(DEFAULT_THEME)
 
 
 # =====================================================================
@@ -281,6 +318,185 @@ class Ft8Signals(QtCore.QObject):
     tick = Signal(float)
 
 
+class SettingsDialog(QtWidgets.QDialog):
+    """Ajustes do app. Tudo vale na hora; os controles espelham os da janela principal."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("Ajustes")
+        self.setMinimumWidth(560)
+        lay = QtWidgets.QVBoxLayout(self)
+        tabs = QtWidgets.QTabWidget()
+        lay.addWidget(tabs)
+
+        # ---- aparência
+        ap = QtWidgets.QWidget()
+        al = QtWidgets.QVBoxLayout(ap)
+        al.addWidget(QtWidgets.QLabel("TEMA", objectName="section"))
+        self.themes = QtWidgets.QListWidget()
+        self.themes.setIconSize(QtCore.QSize(96, 28))
+        for name, t in THEMES.items():
+            it = QtWidgets.QListWidgetItem(self._swatch(t), "  " + name)
+            it.setData(Qt.UserRole, name)
+            self.themes.addItem(it)
+            if name == win.settings.value("theme", DEFAULT_THEME):
+                self.themes.setCurrentItem(it)
+        self.themes.setFixedHeight(len(THEMES) * 46 + 8)
+        self.themes.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.themes.currentItemChanged.connect(lambda it, _: it and win.apply_theme(it.data(Qt.UserRole)))
+        al.addWidget(self.themes)
+        form = QtWidgets.QFormLayout()
+        self.cmap = QtWidgets.QComboBox()
+        self.cmap.addItems([win.cmap_combo.itemText(i) for i in range(win.cmap_combo.count())])
+        self.cmap.setCurrentText(win.cmap_combo.currentText())
+        self.cmap.currentTextChanged.connect(win.cmap_combo.setCurrentText)
+        form.addRow("Cores do waterfall:", self.cmap)
+        al.addLayout(form)
+        al.addStretch(1)
+        tabs.addTab(ap, "Aparência")
+
+        # ---- rádio
+        rd = QtWidgets.QWidget()
+        rf = QtWidgets.QFormLayout(rd)
+        self.conn = QtWidgets.QComboBox()
+        self.conn.addItems(["USB", "Wi-Fi"])
+        self.conn.setCurrentText(win.conn_mode.currentText())
+        self.conn.currentTextChanged.connect(win.conn_mode.setCurrentText)
+        rf.addRow("Conexão:", self.conn)
+        self.host = QtWidgets.QLineEdit(win.conn_host.text())
+        self.host.setPlaceholderText("ats-mini.local ou 192.168.x.x")
+        self.host.editingFinished.connect(self._host_done)
+        rf.addRow("Endereço Wi-Fi:", self.host)
+        note = QtWidgets.QLabel("Pelo Wi-Fi, ative no rádio Settings › TCP Port › Ad hoc. "
+                                "Pela USB, Settings › USB Port › Ad hoc.", objectName="muted")
+        note.setWordWrap(True)
+        rf.addRow(note)
+        tabs.addTab(rd, "Rádio")
+
+        # ---- navegador
+        wb = QtWidgets.QWidget()
+        wf = QtWidgets.QFormLayout(wb)
+        self.web_on = QtWidgets.QCheckBox("Ligar o controle pelo navegador")
+        self.web_on.setChecked(win.web_btn.isChecked())
+        self.web_on.toggled.connect(win.web_btn.setChecked)
+        wf.addRow(self.web_on)
+        self.port = QtWidgets.QSpinBox(minimum=1024, maximum=65535)
+        self.port.setValue(int(win.settings.value("web_port", 8073)))
+        self.port.editingFinished.connect(self._port_done)
+        wf.addRow("Porta:", self.port)
+        note = QtWidgets.QLabel("Sem senha: use só na rede de casa.", objectName="muted")
+        wf.addRow(note)
+        tabs.addTab(wb, "Navegador")
+
+        # ---- FT8
+        ft = QtWidgets.QWidget()
+        ff = QtWidgets.QFormLayout(ft)
+        self.call = QtWidgets.QLineEdit(win.ft8_call.text())
+        self.call.setPlaceholderText("PY2XXX")
+        self.call.textChanged.connect(lambda t: win.ft8_call.setText(t.strip().upper()))
+        ff.addRow("Meu indicativo:", self.call)
+        self.detached = QtWidgets.QCheckBox("Abrir o FT8 em janela separada")
+        self.detached.setChecked(win.ft8_panel.parent() is win.ft8_win)
+        self.detached.toggled.connect(win._ft8_detach)
+        ff.addRow(self.detached)
+        tabs.addTab(ft, "FT8")
+
+        close = QtWidgets.QDialogButtonBox()
+        close.addButton("Fechar", QtWidgets.QDialogButtonBox.RejectRole)
+        close.rejected.connect(self.close)
+        lay.addWidget(close)
+
+    @staticmethod
+    def _swatch(t):
+        pm = QtGui.QPixmap(96, 28)
+        pm.fill(QtGui.QColor(t["BG"]))
+        p = QtGui.QPainter(pm)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setBrush(QtGui.QColor(t["PANEL2"]))
+        p.setPen(QtGui.QColor(t["BORDER"]))
+        p.drawRoundedRect(QtCore.QRectF(3, 3, 90, 22), 5, 5)
+        for i, k in enumerate(("DIGITS", "ACCENT", "GREEN", "AMBER")):
+            p.setBrush(QtGui.QColor(t[k]))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(QtCore.QRectF(10 + i * 20, 8, 12, 12))
+        p.end()
+        return QtGui.QIcon(pm)
+
+    def _host_done(self):
+        new = self.host.text().strip()
+        if new and new != self.win.conn_host.text().strip():
+            self.win.conn_host.setText(new)
+            self.win._conn_changed()
+
+    def _port_done(self):
+        w = self.win
+        if int(w.settings.value("web_port", 8073)) == self.port.value():
+            return
+        w.settings.setValue("web_port", self.port.value())
+        if w.web_btn.isChecked():          # reinicia o servidor na porta nova
+            w.web_btn.setChecked(False)
+            w.web_btn.setChecked(True)
+
+
+class AboutDialog(QtWidgets.QDialog):
+    def __init__(self, win):
+        super().__init__(win)
+        self.setWindowTitle(f"Sobre o {APP_NAME}")
+        self.setFixedWidth(500)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setSpacing(10)
+        lay.setContentsMargins(28, 24, 28, 20)
+        icon = QtWidgets.QLabel()
+        icon.setPixmap(make_icon().pixmap(112, 112))
+        icon.setAlignment(Qt.AlignCenter)
+        lay.addWidget(icon)
+        name = QtWidgets.QLabel(APP_NAME)
+        name.setAlignment(Qt.AlignCenter)
+        name.setStyleSheet(f"font-size: 22px; font-weight: 700; color: {TEXT};")
+        lay.addWidget(name)
+        ver = QtWidgets.QLabel(f"versão {APP_VERSION}", objectName="muted")
+        ver.setAlignment(Qt.AlignCenter)
+        lay.addWidget(ver)
+        desc = QtWidgets.QLabel("Controle, espectro, waterfall e decodificador FT8 para os receptores "
+                                "ATS Mini (SI4732 + ESP32-S3), pela USB, pelo Wi-Fi ou pelo navegador.")
+        desc.setWordWrap(True)
+        desc.setAlignment(Qt.AlignCenter)
+        lay.addWidget(desc)
+
+        st = win.last
+        if st:
+            v = f"{st.version // 100}.{st.version % 100:02d}"
+            radio = (f"Rádio conectado: firmware <b>v{v}</b> via {win.conn_mode.currentText()}"
+                     f" · {st.band} {st.mode} · bateria {st.voltage:.2f} V")
+        else:
+            radio = "Nenhum rádio conectado agora."
+        r = QtWidgets.QLabel(radio)
+        r.setAlignment(Qt.AlignCenter)
+        r.setStyleSheet(f"background: {PANEL2}; border: 1px solid {BORDER}; border-radius: 8px; padding: 8px;")
+        lay.addWidget(r)
+
+        link = f"color:{ACCENT}; text-decoration:none"
+        cred = QtWidgets.QLabel(
+            f"<p style='line-height:140%'>"
+            f"<b>Código-fonte:</b> <a style='{link}' href='{REPO_URL}'>github.com/rogpires/ReceptorATS</a><br>"
+            f"<b>Firmware do rádio:</b> <a style='{link}' href='https://github.com/esp32-si4732/ats-mini'>"
+            f"esp32-si4732/ats-mini</a><br>"
+            f"<b>Decodificador FT8:</b> <a style='{link}' href='https://github.com/kgoba/ft8_lib'>ft8_lib</a>"
+            f" (Karlis Goba, MIT)<br>"
+            f"<b>Feito com:</b> Python {sys.version.split()[0]}, PySide6 {PySide6.__version__}, "
+            f"pyqtgraph {pg.__version__}, numpy {np.__version__}, sounddevice</p>")
+        cred.setOpenExternalLinks(True)
+        cred.setWordWrap(True)
+        lay.addWidget(cred)
+        lic = QtWidgets.QLabel("Licença MIT · © 2026 Rogerio Cesar Gomes Pires", objectName="muted")
+        lic.setAlignment(Qt.AlignCenter)
+        lay.addWidget(lic)
+        ok = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok)
+        ok.accepted.connect(self.accept)
+        lay.addWidget(ok)
+
+
 class Ft8Window(QtWidgets.QWidget):
     """Janela própria do FT8, para usar grande ou em outro monitor."""
     closed = Signal()
@@ -346,7 +562,7 @@ class SMeter(QtWidgets.QWidget):
             r = QtCore.QRectF(bar.left() + i * seg_w + 1, bar.top(), seg_w - 2, bar.height())
             p.fillRect(r, c)
         px = bar.left() + peak * bar.width()
-        p.fillRect(QtCore.QRectF(px - 1, bar.top() - 2, 2, bar.height() + 4), QtGui.QColor("#ffffff"))
+        p.fillRect(QtCore.QRectF(px - 1, bar.top() - 2, 2, bar.height() + 4), QtGui.QColor(TEXT))
         p.setPen(QtGui.QColor(MUTED))
         f = p.font()
         f.setPointSize(10)
@@ -549,7 +765,8 @@ class MainWindow(QtWidgets.QMainWindow):
         pal.setColor(QtGui.QPalette.WindowText, QtGui.QColor(DIGITS))
         self.lcd.setPalette(pal)
         glow = QtWidgets.QGraphicsDropShadowEffect(blurRadius=28, offset=QtCore.QPointF(0, 0))
-        glow.setColor(QtGui.QColor(94, 234, 212, 150))
+        glow.setColor(QtGui.QColor(*GLOW))
+        self.lcd_glow = glow
         self.lcd.setGraphicsEffect(glow)
         self.lcd.installEventFilter(self)
         self.unit = QtWidgets.QLabel("kHz", objectName="unit")
@@ -770,9 +987,116 @@ class MainWindow(QtWidgets.QMainWindow):
         tabs.currentChanged.connect(self._tab_changed)
 
         self.statusBar().showMessage("Iniciando…")
+        self._build_menu()
+        self._style_plots()
+
+    def _build_menu(self):
+        mb = self.menuBar()
+        app_menu = mb.addMenu("Arquivo")
+        about = QtGui.QAction(f"Sobre o {APP_NAME}", self)
+        about.setMenuRole(QtGui.QAction.AboutRole)          # no Mac vai para o menu do app
+        about.triggered.connect(self.show_about)
+        prefs = QtGui.QAction("Ajustes…", self)
+        prefs.setMenuRole(QtGui.QAction.PreferencesRole)
+        prefs.setShortcut(QtGui.QKeySequence.Preferences)   # ⌘,
+        prefs.triggered.connect(self.show_settings)
+        app_menu.addAction(about)
+        app_menu.addAction(prefs)
+        view = mb.addMenu("Janela")
+        ft = QtGui.QAction("FT8 em janela separada", self)
+        ft.setShortcut("Ctrl+8")
+        ft.triggered.connect(lambda: self._ft8_detach(True))
+        view.addAction(ft)
+        theme_menu = view.addMenu("Tema")
+        group = QtGui.QActionGroup(self)
+        for name in THEMES:
+            a = QtGui.QAction(name, self, checkable=True)
+            a.setChecked(name == self.settings.value("theme", DEFAULT_THEME))
+            a.triggered.connect(lambda _=False, n=name: self.apply_theme(n))
+            group.addAction(a)
+            theme_menu.addAction(a)
+        self.theme_actions = group
+        help_menu = mb.addMenu("Ajuda")
+        gh = QtGui.QAction("Página do projeto no GitHub", self)
+        gh.triggered.connect(lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl(REPO_URL)))
+        help_menu.addAction(gh)
+        # atalhos visíveis no rodapé
+        for text, tip, fn in (("⚙︎ Ajustes", "Ajustes (⌘,)", self.show_settings),
+                              ("ⓘ Sobre", f"Sobre o {APP_NAME}", self.show_about)):
+            b = QtWidgets.QToolButton(text=text)
+            b.setToolTip(tip)
+            b.setStyleSheet("font-size: 12px; padding: 2px 8px;")
+            b.clicked.connect(fn)
+            self.statusBar().addPermanentWidget(b)
+
+    def show_settings(self):
+        if getattr(self, "_settings_dlg", None) is None:
+            self._settings_dlg = SettingsDialog(self)
+            self._settings_dlg.finished.connect(lambda _: setattr(self, "_settings_dlg", None))
+        self._settings_dlg.show()
+        self._settings_dlg.raise_()
+        self._settings_dlg.activateWindow()
+
+    def show_about(self):
+        AboutDialog(self).exec()
+
+    def apply_theme(self, name):
+        if name not in THEMES:
+            return
+        set_theme(name)
+        self.settings.setValue("theme", name)
+        for a in self.theme_actions.actions():
+            a.setChecked(a.text() == name)
+        self._apply_style()
+        self._style_plots()
+        self.smeter.update()
+        if self.web and self.web.url:
+            self.web_link.setText(f'<a style="color:{DIGITS}" href="{self.web.url}">{self.web.url}</a>')
+        self.statusBar().showMessage(f"Tema: {name}", 3000)
+
+    def _style_plots(self):
+        """Aplica as cores do tema aos gráficos (pyqtgraph não usa a folha de estilo)."""
+        pal = self.lcd.palette()
+        pal.setColor(QtGui.QPalette.WindowText, QtGui.QColor(DIGITS))
+        self.lcd.setPalette(pal)
+        self.lcd_glow.setColor(QtGui.QColor(*GLOW))
+        acc = QtGui.QColor(ACCENT)
+        fill = QtGui.QLinearGradient(0, 0, 0, 1)
+        fill.setCoordinateMode(QtGui.QGradient.ObjectBoundingMode)
+        c0, c1 = QtGui.QColor(acc), QtGui.QColor(acc)
+        c0.setAlpha(120)
+        c1.setAlpha(5)
+        fill.setColorAt(0, c0)
+        fill.setColorAt(1, c1)
+        self.spec_curve.setPen(pg.mkPen(ACCENT, width=1.6))
+        self.spec_curve.setBrush(QtGui.QBrush(fill))
+        amber = QtGui.QColor(AMBER)
+        amber.setAlpha(150)
+        self.peak_curve.setPen(pg.mkPen(amber, width=1))
+        dg = QtGui.QColor(DIGITS)
+        dg.setAlpha(18)
+        self.passband.setBrush(pg.mkBrush(dg))
+        txt = QtGui.QColor(TEXT)
+        txt.setAlpha(90)
+        self.vline.setPen(pg.mkPen(txt, style=Qt.DashLine))
+        self.vline2.setPen(pg.mkPen(txt, style=Qt.DashLine))
+        self.rssi_curve.setPen(pg.mkPen(GREEN, width=2))
+        self.snr_curve.setPen(pg.mkPen(AMBER, width=2))
+        self.scan_snr.setPen(pg.mkPen(AMBER, width=1.5))
+        self.scan_marker.setPen(pg.mkPen(DIGITS, width=1.5))
+        self.gw.setBackground(PANEL)
+        plots = [self.spec_plot, self.wf_plot, self.sig_plot.getPlotItem(), self.scan_plot.getPlotItem()]
+        self.sig_plot.setBackground(PANEL)
+        self.scan_plot.setBackground(PANEL)
+        for pl in plots:
+            for side in ("left", "bottom"):
+                ax = pl.getAxis(side)
+                ax.setPen(pg.mkPen(BORDER))
+                ax.setTextPen(pg.mkPen(MUTED))
 
     def _tab_signal(self):
         w = pg.PlotWidget(background=PANEL)
+        self.sig_plot = w
         w.setMouseEnabled(False, False)
         w.hideButtons()
         w.showGrid(x=True, y=True, alpha=0.12)
@@ -1121,8 +1445,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if st and st.mode == "USB":
             for d in decodes:
                 label = ft8.sender(d.message)
-                color = RED if (mine and mine in d.message.split()) else (GREEN if d.is_cq else "#e2e8f0")
-                ti = pg.TextItem(label, color=color, anchor=(0.5, 0), fill=pg.mkBrush(10, 14, 22, 170))
+                color = RED if (mine and mine in d.message.split()) else (GREEN if d.is_cq else TEXT)
+                bg = QtGui.QColor(PANEL)
+                bg.setAlpha(190)
+                ti = pg.TextItem(label, color=color, anchor=(0.5, 0), fill=pg.mkBrush(bg))
                 ti.setPos(d.freq + 22, 4)
                 self.wf_plot.addItem(ti)
                 self.ft8_labels.append(ti)
@@ -1148,9 +1474,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def _apply_style(self):
         self.setStyleSheet(f"""
         QMainWindow, QWidget {{ background: {BG}; color: {TEXT}; font-size: 13px; }}
-        QFrame#header {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #0f1a2b, stop:1 #111827);
+        QFrame#header {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 {HEADER_A}, stop:1 {PANEL});
                          border: 1px solid {BORDER}; border-radius: 14px; }}
         QFrame#header QWidget {{ background: transparent; }}
+        QFrame#header QPushButton#primary {{ background: {PRIMARY}; }}
+        QFrame#header QPushButton#primary:hover {{ background: {PRIMARY_HOVER}; }}
+        QFrame#header QPushButton {{ background: {BTN}; }}
+        QFrame#header QPushButton:checked {{ background: {PRIMARY}; color: white; }}
+        QFrame#header QLineEdit, QFrame#header QComboBox {{ background: {INPUT}; }}
         QFrame#panel {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 12px; }}
         QFrame#panel QLabel {{ background: transparent; }}
         QFrame#card {{ background: {PANEL2}; border: 1px solid {BORDER}; border-radius: 10px; }}
@@ -1159,31 +1490,31 @@ class MainWindow(QtWidgets.QMainWindow):
         QLabel#cardValue {{ color: {TEXT}; font-size: 15px; font-weight: 600; }}
         QLabel#section {{ color: {MUTED}; font-size: 11px; font-weight: 700; letter-spacing: 1px; }}
         QLabel#unit {{ color: {MUTED}; font-size: 22px; padding-bottom: 14px; }}
-        QLabel#badge {{ background: #1e293b; color: {TEXT}; border-radius: 6px; padding: 2px 10px;
+        QLabel#badge {{ background: {BTN}; color: {TEXT}; border-radius: 6px; padding: 2px 10px;
                         font-weight: 700; }}
-        QLabel#badgeAccent {{ background: #0c4a6e; color: #bae6fd; border-radius: 6px; padding: 2px 10px;
+        QLabel#badgeAccent {{ background: {BADGE_ACC_BG}; color: {BADGE_ACC_FG}; border-radius: 6px; padding: 2px 10px;
                               font-weight: 700; }}
         QLabel#conn {{ color: {MUTED}; font-size: 12px; }}
         QLabel#stat {{ color: {TEXT}; font-size: 13px; }}
         QLabel#busy {{ color: {AMBER}; font-size: 12px; }}
         QLabel#cursor {{ color: {DIGITS}; font-family: Menlo; }}
         QLabel#muted {{ color: {MUTED}; }}
-        QLabel#hint {{ color: {AMBER}; background: #2a2110; border-radius: 6px; padding: 6px 10px; }}
-        QToolButton {{ background: #1e293b; border: 1px solid {BORDER}; border-radius: 6px;
+        QLabel#hint {{ color: {AMBER}; background: {HINT_BG}; border-radius: 6px; padding: 6px 10px; }}
+        QToolButton {{ background: {BTN}; border: 1px solid {BORDER}; border-radius: 6px;
                        padding: 3px 9px; color: {TEXT}; font-size: 14px; }}
-        QToolButton:hover {{ background: #26354f; }}
-        QToolButton:pressed {{ background: {ACCENT}; color: #00121c; }}
-        QPushButton {{ background: #1e293b; border: 1px solid {BORDER}; border-radius: 7px;
+        QToolButton:hover {{ background: {BTN_HOVER}; }}
+        QToolButton:pressed {{ background: {ACCENT}; color: {ON_ACCENT}; }}
+        QPushButton {{ background: {BTN}; border: 1px solid {BORDER}; border-radius: 7px;
                        padding: 6px 14px; color: {TEXT}; }}
-        QPushButton:hover {{ background: #26354f; }}
-        QPushButton#primary {{ background: #0369a1; border-color: #0284c7; color: white; font-weight: 600; }}
-        QPushButton#primary:hover {{ background: #0284c7; }}
-        QLineEdit, QComboBox, QDoubleSpinBox {{ background: #0d1422; border: 1px solid {BORDER};
+        QPushButton:hover {{ background: {BTN_HOVER}; }}
+        QPushButton#primary {{ background: {PRIMARY}; border-color: {PRIMARY_HOVER}; color: white; font-weight: 600; }}
+        QPushButton#primary:hover {{ background: {PRIMARY_HOVER}; }}
+        QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {{ background: {INPUT}; border: 1px solid {BORDER};
                        border-radius: 6px; padding: 4px 8px; color: {TEXT}; }}
-        QComboBox QAbstractItemView {{ background: {PANEL2}; selection-background-color: #0369a1; }}
-        QSlider::groove:horizontal {{ height: 4px; background: #24324a; border-radius: 2px; }}
+        QComboBox QAbstractItemView {{ background: {PANEL2}; selection-background-color: {PRIMARY}; }}
+        QSlider::groove:horizontal {{ height: 4px; background: {GROOVE}; border-radius: 2px; }}
         QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
-        QSlider::handle:horizontal {{ background: white; width: 14px; margin: -6px 0; border-radius: 7px; }}
+        QSlider::handle:horizontal {{ background: {HANDLE}; border: 1px solid {BORDER}; width: 14px; margin: -6px 0; border-radius: 7px; }}
         QTabWidget::pane {{ border: 1px solid {BORDER}; border-radius: 10px; background: {PANEL}; top: -1px; }}
         QTabWidget > QWidget > QWidget {{ background: {PANEL}; }}
         QTabBar::tab {{ background: transparent; color: {MUTED}; padding: 7px 16px; }}
@@ -1192,6 +1523,12 @@ class MainWindow(QtWidgets.QMainWindow):
         QHeaderView::section {{ background: {PANEL2}; color: {MUTED}; border: none; padding: 4px; }}
         QStatusBar {{ color: {MUTED}; }}
         QSplitter::handle {{ background: {BG}; height: 8px; }}
+        QCheckBox {{ background: transparent; }}
+        QDialog QLabel, QTabWidget QLabel {{ background: transparent; }}
+        QListWidget {{ background: {PANEL2}; border: 1px solid {BORDER}; border-radius: 8px; }}
+        QListWidget::item {{ padding: 6px; border-radius: 6px; }}
+        QListWidget::item:selected {{ background: {PRIMARY}; color: white; }}
+        QDialog {{ background: {BG}; }}
         """)
 
     def _apply_cmap(self, name):
@@ -1693,6 +2030,7 @@ def main():
     QtWidgets.QApplication.setApplicationName(APP_NAME)
     app = QtWidgets.QApplication(sys.argv)
     app.setWindowIcon(make_icon())
+    set_theme(QtCore.QSettings("ReceptorATS", "ATSMiniControl").value("theme", DEFAULT_THEME))
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

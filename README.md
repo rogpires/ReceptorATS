@@ -35,6 +35,7 @@
 | 📡 **Varredura RF** | Mede o RSSI e o SNR passo a passo numa faixa da banda e mostra em barras. Clique numa barra para sintonizar |
 | 💾 **Memórias** | Lê as memórias do rádio. Duplo clique muda banda, modo e frequência |
 | 📸 **Tela do rádio** | Captura o display do ATS Mini e salva em PNG |
+| 🎨 **Temas** | Noite azul, Grafite, Âmbar vintage, Verde fósforo e Claro, trocando na hora em **Ajustes** (⌘,) ou no menu **Janela › Tema** |
 | 📡 **Decodificador FT8** | Decodifica FT8 do áudio do rádio a cada 15 s, mostra a lista com SNR e os indicativos sobre o waterfall, inclusive no navegador |
 | 🌐 **Controle pelo navegador** | Celular, tablet ou outro computador da rede: frequência, S-meter, controles, waterfall com toque para sintonizar, memórias e tela do rádio |
 | 📶 **USB ou Wi-Fi** | Conecta pelo cabo ou pela rede (firmware v2.39+), com o mesmo protocolo e todos os recursos |
@@ -115,6 +116,11 @@ Cuidados:
 - **Bluetooth:** a documentação do firmware desaconselha ligar Bluetooth e Wi-Fi juntos.
 - **Captura de tela:** pelo Wi-Fi leva cerca de 9 s, contra 2 s pela USB.
 - **Waterfall:** vem do áudio do rádio, então continua precisando do som chegando ao Mac.
+
+## Ajustes e Sobre
+
+- **Ajustes** (⌘, ou o botão **⚙︎ Ajustes** no rodapé): tema, cores do waterfall, conexão USB/Wi-Fi e endereço do rádio, controle pelo navegador e porta, seu indicativo e se o FT8 abre em janela separada. Tudo vale na hora e fica salvo.
+- **Sobre** (menu do app ou **ⓘ Sobre** no rodapé): versão do app, firmware e bateria do rádio conectado, créditos e licença.
 
 ## Decodificador FT8
 
