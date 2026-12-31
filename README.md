@@ -35,6 +35,7 @@
 | 📡 **Varredura RF** | Mede o RSSI e o SNR passo a passo numa faixa da banda e mostra em barras. Clique numa barra para sintonizar |
 | 💾 **Memórias** | Lê as memórias do rádio. Duplo clique muda banda, modo e frequência |
 | 📸 **Tela do rádio** | Captura o display do ATS Mini e salva em PNG |
+| 📡 **Decodificador FT8** | Decodifica FT8 do áudio do rádio a cada 15 s, mostra a lista com SNR e os indicativos sobre o waterfall, inclusive no navegador |
 | 🌐 **Controle pelo navegador** | Celular, tablet ou outro computador da rede: frequência, S-meter, controles, waterfall com toque para sintonizar, memórias e tela do rádio |
 | 📶 **USB ou Wi-Fi** | Conecta pelo cabo ou pela rede (firmware v2.39+), com o mesmo protocolo e todos os recursos |
 | 🔌 **Reconexão** | Encontra o rádio sozinho e reconecta se a conexão cair |
@@ -114,6 +115,22 @@ Cuidados:
 - **Bluetooth:** a documentação do firmware desaconselha ligar Bluetooth e Wi-Fi juntos.
 - **Captura de tela:** pelo Wi-Fi leva cerca de 9 s, contra 2 s pela USB.
 - **Waterfall:** vem do áudio do rádio, então continua precisando do som chegando ao Mac.
+
+## Decodificador FT8
+
+A aba **FT8** do app decodifica o modo digital FT8 a partir do áudio do rádio. O decodificador é o [ft8_lib](https://github.com/kgoba/ft8_lib) (MIT).
+
+1. Compile o decodificador uma vez com `tools/build_ft8.sh`. O `build_app.py` faz isso sozinho se ele estiver faltando.
+2. Na aba FT8, escolha a banda (40m 7,074, 20m 14,074…) e clique em **Ir (USB)**. O rádio vai para a frequência certa em USB.
+3. Clique em **Decodificar FT8**.
+
+- A cada ciclo de 15 s (UTC :00, :15, :30, :45), o app recorta o áudio, converte para 12 kHz e decodifica.
+- A lista mostra a hora UTC, o SNR, o DT, a frequência de áudio e a mensagem. Chamadas de **CQ** aparecem em verde, e mensagens com o **seu indicativo** em vermelho.
+- Os indicativos aparecem sobre a trilha de cada sinal no waterfall, e as decodificações também chegam à página web.
+- O SNR é **estimado** pelo app, no padrão do WSJT-X (em 2500 Hz). Nos testes ficou a poucos dB do WSJT-X.
+- O **relógio do Mac precisa estar certo**, com erro abaixo de cerca de 1 s. Confira com `sntp time.apple.com`.
+- **Sobre o áudio:** com o microfone da webcam ouvindo o alto-falante só passam os sinais mais fortes. Um cabo da saída de fone do rádio para uma placa de som USB rende muito mais decodificações.
+- O app só recebe, não transmite.
 
 ## Controle pelo navegador
 

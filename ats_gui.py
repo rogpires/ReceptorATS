@@ -27,6 +27,7 @@ from PySide6.QtCore import Qt, Signal
 
 from ats_mini import ATSMini, Status, parse_freq, step_hz
 from web_server import WebBridge
+import ft8
 
 APP_NAME = "ATS Mini Control"
 pg.setConfigOptions(imageAxisOrder="row-major", antialias=True)
@@ -189,12 +190,15 @@ def do_goto_memory(radio: ATSMini, band, hz, mode):
 # Áudio: captura + buffer circular
 # =====================================================================
 class AudioEngine:
+    RING_SECONDS = 24          # cobre um ciclo FT8 inteiro (15 s) com folga
+
     def __init__(self):
         self.stream = None
         self.sr = 48000
         self.lock = threading.Lock()
-        self.ring = np.zeros(1 << 16, np.float32)
-        self.w = 0
+        self.ring = np.zeros(self.RING_SECONDS * self.sr, np.float32)
+        self.w = 0                 # total de amostras recebidas
+        self.t_last = 0.0          # horário (time.time) da última amostra recebida
 
     @staticmethod
     def inputs():
@@ -208,6 +212,9 @@ class AudioEngine:
         self.stop()
         info = sd.query_devices(device)
         self.sr = int(info["default_samplerate"])
+        with self.lock:
+            self.ring = np.zeros(self.RING_SECONDS * self.sr, np.float32)
+            self.w = 0
         self.stream = sd.InputStream(device=device, channels=1, samplerate=self.sr,
                                      blocksize=1024, dtype="float32", callback=self._cb)
         self.stream.start()
@@ -222,6 +229,7 @@ class AudioEngine:
         self.stream = None
 
     def _cb(self, indata, frames, t, status):
+        now = time.time()
         x = indata[:, 0]
         n = len(x)
         L = len(self.ring)
@@ -234,16 +242,45 @@ class AudioEngine:
                 self.ring[i:] = x[:k]
                 self.ring[:n - k] = x[k:]
             self.w += n
+            self.t_last = now
+
+    def _span(self, start, n):
+        """Copia n amostras a partir do índice absoluto start (com o lock já tomado)."""
+        L = len(self.ring)
+        i = start % L
+        if i + n <= L:
+            return self.ring[i:i + n].copy()
+        return np.concatenate((self.ring[i:], self.ring[:n - (L - i)]))
 
     def latest(self, n):
         with self.lock:
-            i = self.w % len(self.ring)
-            return np.roll(self.ring, -i)[-n:].copy(), self.w
+            have = min(n, self.w, len(self.ring))
+            x = self._span(self.w - have, have)
+            w = self.w
+        if have < n:
+            x = np.concatenate((np.zeros(n - have, np.float32), x))
+        return x, w
+
+    def between(self, t0, t1):
+        """Áudio entre os instantes de relógio t0 e t1, ou None se não houver."""
+        with self.lock:
+            if not self.stream or not self.w:
+                return None
+            end = self.w - int(round((self.t_last - t1) * self.sr))
+            start = self.w - int(round((self.t_last - t0) * self.sr))
+            if start < max(0, self.w - len(self.ring)) or end > self.w:
+                return None
+            return self._span(start, end - start), self.sr
 
 
 # =====================================================================
 # Widgets
 # =====================================================================
+class Ft8Signals(QtCore.QObject):
+    result = Signal(str, object)
+    tick = Signal(float)
+
+
 class SMeter(QtWidgets.QWidget):
     """S-meter: 0..34 dBµV = S0..S9, depois +10..+40 dB."""
     SEGS = 34
@@ -430,6 +467,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.web: WebBridge | None = None
         self._web_tick = 0
         self.audio = AudioEngine()
+        self.ft8_sig = Ft8Signals()
+        self.ft8_sig.result.connect(self._ft8_result)
+        self.ft8_sig.tick.connect(lambda left: self.ft8_next.setText(f"próximo ciclo em {left:4.1f} s"))
+        self.ft8_dec = ft8.Ft8Decoder(self.audio.between, self.ft8_sig.result.emit, self.ft8_sig.tick.emit)
+        self.ft8_labels = []
+        self.ft8_count = 0
 
         self._build_ui()
         self._apply_style()
@@ -694,6 +737,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tabs.addTab(self._tab_scan(), "Varredura RF")
         tabs.addTab(self._tab_memories(), "Memórias")
         tabs.addTab(self._tab_screen(), "Tela do rádio")
+        tabs.addTab(self._tab_ft8(), "FT8")
         self.tabs = tabs
 
         split = QtWidgets.QSplitter(Qt.Vertical)
@@ -704,6 +748,9 @@ class MainWindow(QtWidgets.QMainWindow):
         split.setSizes([640, 200])
         tabs.setMinimumHeight(150)
         root.addWidget(split, 1)
+        self.split = split
+        self._split_normal = None
+        tabs.currentChanged.connect(self._tab_changed)
 
         self.statusBar().showMessage("Iniciando…")
 
@@ -773,6 +820,151 @@ class MainWindow(QtWidgets.QMainWindow):
         self.mem_table.cellDoubleClicked.connect(self._mem_go)
         lay.addWidget(self.mem_table)
         return w
+
+    def _tab_changed(self, idx):
+        """A aba FT8 precisa de espaço para a lista; as outras usam o tamanho normal."""
+        total = sum(self.split.sizes())
+        if self.tabs.tabText(idx) == "FT8":
+            if self._split_normal is None:
+                self._split_normal = self.split.sizes()
+            self.split.setSizes([int(total * 0.52), total - int(total * 0.52)])
+        elif self._split_normal is not None:
+            self.split.setSizes(self._split_normal)
+            self._split_normal = None
+
+    def _tab_ft8(self):
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        top = QtWidgets.QHBoxLayout()
+        self.ft8_btn = QtWidgets.QPushButton("▶ Decodificar FT8", objectName="primary")
+        self.ft8_btn.setCheckable(True)
+        self.ft8_btn.toggled.connect(self._ft8_toggle)
+        top.addWidget(self.ft8_btn)
+        top.addSpacing(10)
+        top.addWidget(QtWidgets.QLabel("Banda:"))
+        self.ft8_band = QtWidgets.QComboBox()
+        for name, hz in ft8.FT8_BANDS:
+            self.ft8_band.addItem(f"{name}  {hz / 1e3:.3f} kHz", hz)
+        self.ft8_band.setCurrentIndex(3)
+        top.addWidget(self.ft8_band)
+        go = QtWidgets.QPushButton("Ir (USB)")
+        go.setToolTip("Sintoniza a frequência FT8 da banda em USB")
+        go.clicked.connect(self._ft8_goto_band)
+        top.addWidget(go)
+        top.addSpacing(10)
+        top.addWidget(QtWidgets.QLabel("Meu indicativo:"))
+        self.ft8_call = QtWidgets.QLineEdit(self.settings.value("callsign", ""))
+        self.ft8_call.setPlaceholderText("PY2XXX")
+        self.ft8_call.setFixedWidth(90)
+        self.ft8_call.textChanged.connect(lambda t: self.settings.setValue("callsign", t.strip().upper()))
+        top.addWidget(self.ft8_call)
+        clear = QtWidgets.QPushButton("Limpar")
+        clear.clicked.connect(lambda: (self.ft8_table.setRowCount(0), self._ft8_status("")))
+        top.addWidget(clear)
+        top.addStretch(1)
+        self.ft8_next = QtWidgets.QLabel("", objectName="muted")
+        top.addWidget(self.ft8_next)
+        lay.addLayout(top)
+        self.ft8_info = QtWidgets.QLabel("", objectName="muted")
+        lay.addWidget(self.ft8_info)
+        self.ft8_table = QtWidgets.QTableWidget(0, 5)
+        self.ft8_table.setHorizontalHeaderLabels(["UTC", "dB", "DT", "Áudio (Hz)", "Mensagem"])
+        hh = self.ft8_table.horizontalHeader()
+        hh.setStretchLastSection(True)
+        for c, wd in enumerate((82, 45, 45, 95)):
+            self.ft8_table.setColumnWidth(c, wd)
+        self.ft8_table.verticalHeader().hide()
+        self.ft8_table.verticalHeader().setDefaultSectionSize(20)
+        self.ft8_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.ft8_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.ft8_table.setFont(QtGui.QFont("Menlo", 11))
+        lay.addWidget(self.ft8_table, 1)
+        if not ft8.available():
+            self.ft8_btn.setEnabled(False)
+            self._ft8_status("Decodificador não encontrado: rode tools/build_ft8.sh e reinstale o app.")
+        else:
+            self._ft8_status("FT8 usa USB. Escolha a banda, clique em Ir e depois em Decodificar.")
+        return w
+
+    def _ft8_status(self, text):
+        self.ft8_info.setText(text)
+
+    def _ft8_goto_band(self):
+        hz = self.ft8_band.currentData()
+        def go(r):
+            r.tune(hz)
+            return r.goto_mode("USB")
+        self._cmd(go, f"Indo para FT8 {hz / 1e3:.0f} kHz")
+
+    def _ft8_toggle(self, on):
+        if on:
+            self.ft8_btn.setText("■ Parar FT8")
+            self.ft8_dec.start()
+            self._ft8_status("Decodificando a cada 15 s (ciclos UTC :00, :15, :30, :45). "
+                             "O relógio do Mac precisa estar certo (Ajustes › Geral › Data e Hora).")
+        else:
+            self.ft8_btn.setText("▶ Decodificar FT8")
+            self.ft8_dec.stop()
+            self.ft8_next.setText("")
+            self._clear_ft8_labels()
+
+    def _clear_ft8_labels(self):
+        for it in self.ft8_labels:
+            self.wf_plot.removeItem(it)
+        self.ft8_labels = []
+
+    def _ft8_result(self, utc, decodes):
+        if not self.ft8_btn.isChecked():
+            return
+        st = self.last
+        mine = self.ft8_call.text().strip().upper()
+        hhmmss = f"{utc[:2]}:{utc[2:4]}:{utc[4:]}"
+        self.ft8_count += len(decodes)
+        warn = ""
+        if st and st.mode != "USB":
+            warn = f"  ⚠︎ o rádio está em {st.mode}; FT8 usa USB"
+        self._ft8_status(f"Ciclo {hhmmss} UTC: {len(decodes)} decodificadas "
+                         f"(total {self.ft8_count}){warn}")
+        if self.web:
+            self.web.publish_ft8(utc, decodes, st.hz if st else 0)
+        t = self.ft8_table
+        t.setUpdatesEnabled(False)
+        for d in reversed(decodes):
+            t.insertRow(0)
+            vals = (hhmmss, f"{d.snr:+d}", f"{d.dt:+.1f}", str(d.freq), d.message)
+            color = None
+            if mine and mine in d.message.split():
+                color = QtGui.QColor(RED)
+            elif d.is_cq:
+                color = QtGui.QColor(GREEN)
+            for c, v in enumerate(vals):
+                it = QtWidgets.QTableWidgetItem(v)
+                if c in (1, 2, 3):
+                    it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if color is not None:
+                    it.setForeground(color)
+                t.setItem(0, c, it)
+        if decodes:
+            t.insertRow(len(decodes))
+            for c in range(5):
+                it = QtWidgets.QTableWidgetItem("")
+                it.setBackground(QtGui.QColor(BORDER))
+                t.setItem(len(decodes), c, it)
+            t.setRowHeight(len(decodes), 3)
+        while t.rowCount() > 1500:
+            t.removeRow(t.rowCount() - 1)
+        t.setUpdatesEnabled(True)
+        # nomes no waterfall, sobre a trilha de cada sinal (só faz sentido em USB)
+        self._clear_ft8_labels()
+        if st and st.mode == "USB":
+            for d in decodes:
+                words = [x for x in d.message.split() if x not in ("CQ", "DX", "RR73", "73", "RRR")]
+                label = words[1] if len(words) > 1 else (words[0] if words else d.message)
+                color = RED if (mine and mine in d.message.split()) else (GREEN if d.is_cq else "#e2e8f0")
+                ti = pg.TextItem(label, color=color, anchor=(0.5, 0), fill=pg.mkBrush(10, 14, 22, 170))
+                ti.setPos(d.freq + 22, 4)
+                self.wf_plot.addItem(ti)
+                self.ft8_labels.append(ti)
 
     def _tab_screen(self):
         w = QtWidgets.QWidget()
@@ -1319,6 +1511,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def closeEvent(self, ev):
         self.settings.setValue("geometry", self.saveGeometry())
         self.dsp_timer.stop()
+        self.ft8_dec.stop()
         self.audio.stop()
         if self.web:
             self.web.stop()

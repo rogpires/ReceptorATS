@@ -114,8 +114,14 @@ def build_icns(png, icns):
 
 def install_runtime():
     os.makedirs(RUNTIME, exist_ok=True)
-    for name in ("ats_gui.py", "ats_mini.py", "web_server.py"):
+    for name in ("ats_gui.py", "ats_mini.py", "web_server.py", "ft8.py"):
         shutil.copy2(os.path.join(ROOT, name), os.path.join(RUNTIME, name))
+    # decodificador FT8 (ft8_lib): compila se ainda não existir
+    decoder = os.path.join(ROOT, "bin", "decode_ft8")
+    if not os.path.exists(decoder):
+        subprocess.run([os.path.join(ROOT, "tools", "build_ft8.sh")], check=True)
+    os.makedirs(os.path.join(RUNTIME, "bin"), exist_ok=True)
+    shutil.copy2(decoder, os.path.join(RUNTIME, "bin", "decode_ft8"))
     shutil.rmtree(os.path.join(RUNTIME, "web"), ignore_errors=True)
     shutil.copytree(os.path.join(ROOT, "web"), os.path.join(RUNTIME, "web"))
     os.makedirs(os.path.join(RUNTIME, "assets"), exist_ok=True)

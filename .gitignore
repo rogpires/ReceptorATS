@@ -3,3 +3,5 @@ __pycache__/
 *.bmp
 *.app/
 backups/
+third_party/
+bin/

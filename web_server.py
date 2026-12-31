@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections import deque
 from concurrent.futures import Future
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -72,6 +73,7 @@ class WebBridge:
         self.lock = threading.Lock()
         self.last_status: dict | None = None
         self.conn_text = "procurando rádio…"
+        self.ft8_recent: deque = deque(maxlen=12)   # últimos ciclos, para quem abre a página depois
         self.httpd = None
 
     # ---------- ciclo de vida ----------
@@ -120,6 +122,13 @@ class WebBridge:
     def publish_error(self, text: str):
         self._broadcast("error", json.dumps({"text": text}))
 
+    def publish_ft8(self, utc: str, decodes, dial_hz: int):
+        payload = {"utc": utc, "dial": dial_hz,
+                   "decodes": [{"snr": d.snr, "dt": d.dt, "freq": d.freq, "message": d.message,
+                                "cq": d.is_cq} for d in decodes]}
+        self.ft8_recent.append(payload)
+        self._broadcast("ft8", json.dumps(payload))
+
     def publish_row(self, db: np.ndarray, bin_hz: float):
         """Uma linha do espectro de áudio, em ordem de frequência de áudio (0 Hz primeiro)."""
         if not self.clients:
@@ -162,6 +171,13 @@ class WebBridge:
             return self.call(lambda r: getattr(r, cmd)(signed(arg)))
         if cmd == "volume":
             return self.call(lambda r: r.set_volume(int(arg)))
+        if cmd == "ft8band":
+            hz = int(arg)
+
+            def go(r):
+                r.tune(hz)
+                return r.goto_mode("USB")
+            return self.call(go)
         if cmd == "memory":
             return self.call(lambda r: goto_memory(r, arg["band"], int(arg["hz"]), arg["mode"]))
         raise ValueError(f"comando desconhecido: {cmd}")
@@ -257,6 +273,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._write_event("conn", json.dumps({"text": b.conn_text}))
             if b.last_status:
                 self._write_event("status", json.dumps(b.last_status))
+            for p in list(b.ft8_recent):
+                self._write_event("ft8", json.dumps(p))
             while True:
                 try:
                     item = q.get(timeout=15)

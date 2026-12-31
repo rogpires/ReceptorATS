@@ -79,6 +79,13 @@
   .mems { display: grid; gap: 4px; max-height: 300px; overflow: auto; margin-top: 8px; }
   .mem { display: grid; grid-template-columns: 34px 52px 1fr 44px; gap: 6px; text-align: left; font-size: 14px; }
   .mem .n { color: var(--muted); }
+  .ft8 { max-height: 340px; overflow: auto; margin-top: 8px; font: 13px ui-monospace, Menlo, monospace; }
+  .ft8 .row { display: grid; grid-template-columns: 62px 34px 46px 1fr; gap: 6px; padding: 2px 4px; }
+  .ft8 .row.cq { color: var(--green); } .ft8 .row.me { color: var(--red); font-weight: 700; }
+  .ft8 .sep { border-top: 1px solid var(--border); margin: 3px 0; }
+  .ft8 .n { color: var(--muted); text-align: right; }
+  .ft8bands { display: flex; flex-wrap: wrap; gap: 4px; }
+  .ft8bands button { padding: 4px 8px; font-size: 13px; }
   #shot { width: 100%; max-width: 480px; image-rendering: pixelated; border-radius: 6px; margin-top: 8px; display: none; }
   #toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); background: #2a2110; color: var(--amber);
     border: 1px solid #4a3a0b; border-radius: 10px; padding: 8px 14px; display: none; max-width: 90vw; z-index: 9; }
@@ -135,6 +142,12 @@
       <canvas id="axis"></canvas>
     </div>
     <div class="hint" id="wfhint">Em LSB/USB, toque ou clique num sinal para sintonizar. O waterfall vem do áudio que chega ao Mac.</div>
+  </section>
+
+  <section class="card">
+    <div class="spec-head"><h2>FT8</h2><span class="hint" id="ft8info" style="margin:0">Ligue em "Decodificar FT8" no app do Mac.</span></div>
+    <div class="ft8bands" id="ft8bands"></div>
+    <div class="ft8" id="ft8list"></div>
   </section>
 
   <section class="grid2">
@@ -368,6 +381,35 @@ scope.addEventListener('click', e => {
   if (!isSSB()) { toast(`Toque para sintonizar funciona em LSB/USB (agora: ${st.mode})`); return; }
   const r = scope.getBoundingClientRect(), off = offsetAt((e.clientX - r.left) / r.width);
   cmd('tune', Math.round((st.hz + off) / 10) * 10);
+});
+
+// ---------- FT8 ----------
+const FT8_BANDS = [['160m', 1840000], ['80m', 3573000], ['40m', 7074000], ['30m', 10136000], ['20m', 14074000],
+                   ['17m', 18100000], ['15m', 21074000], ['12m', 24915000], ['10m', 28074000], ['6m', 50313000]];
+for (const [n, hz] of FT8_BANDS) {
+  const b = document.createElement('button'); b.textContent = n; b.title = (hz / 1e3).toFixed(3) + ' kHz USB';
+  b.onclick = () => cmd('ft8band', hz); $('#ft8bands').appendChild(b);
+}
+const myCall = (new URLSearchParams(location.search).get('call') || localStorage.getItem('call') || '').toUpperCase();
+let ft8Total = 0;
+es.addEventListener('ft8', e => {
+  const p = JSON.parse(e.data), list = $('#ft8list'), t = p.utc;
+  const hhmmss = `${t.slice(0, 2)}:${t.slice(2, 4)}:${t.slice(4)}`;
+  ft8Total += p.decodes.length;
+  $('#ft8info').textContent = `Ciclo ${hhmmss} UTC: ${p.decodes.length} decodificadas (total ${ft8Total})`;
+  if (!p.decodes.length) return;
+  const frag = document.createDocumentFragment();
+  for (const d of p.decodes) {
+    const r = document.createElement('div');
+    const me = myCall && d.message.split(' ').includes(myCall);
+    r.className = 'row' + (me ? ' me' : d.cq ? ' cq' : '');
+    r.innerHTML = `<span class="n">${hhmmss}</span><span class="n">${d.snr > 0 ? '+' : ''}${d.snr}</span><span class="n">${d.freq}</span><span></span>`;
+    r.lastChild.textContent = d.message;
+    frag.appendChild(r);
+  }
+  const sep = document.createElement('div'); sep.className = 'sep'; frag.appendChild(sep);
+  list.prepend(frag);
+  while (list.childElementCount > 600) list.lastChild.remove();
 });
 
 // ---------- memórias e tela ----------
