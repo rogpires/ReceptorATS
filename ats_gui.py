@@ -458,6 +458,9 @@ class AboutDialog(QtWidgets.QDialog):
         ver = QtWidgets.QLabel(f"versão {APP_VERSION}", objectName="muted")
         ver.setAlignment(Qt.AlignCenter)
         lay.addWidget(ver)
+        by = QtWidgets.QLabel(f"por <b style='color:{DIGITS}; font-size:16px'>PY2EQ</b> · Rogerio Cesar Gomes Pires")
+        by.setAlignment(Qt.AlignCenter)
+        lay.addWidget(by)
         desc = QtWidgets.QLabel("Controle, espectro, waterfall e decodificador FT8 para os receptores "
                                 "ATS Mini (SI4732 + ESP32-S3), pela USB, pelo Wi-Fi ou pelo navegador.")
         desc.setWordWrap(True)
