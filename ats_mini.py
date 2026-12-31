@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Controle do receptor ATS Mini (firmware ATS-Mini v2.27) pela porta serial USB.
+"""Controle do receptor ATS Mini (firmware ATS-Mini v2.27 ou mais novo) pela porta serial USB.
 
 Uso rápido:
     python ats_mini.py status
-    python ats_mini.py tune 7.074M        # sintoniza (dentro da banda atual)
+    python ats_mini.py tune 7.074M        # sintoniza (escolhe a banda no firmware v2.34+)
     python ats_mini.py band +             # próxima banda
     python ats_mini.py volume 30
     python ats_mini.py watch              # status ao vivo
@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
+import os
 import re
 import sys
 import time
@@ -21,6 +23,30 @@ from dataclasses import dataclass
 import serial
 
 BAUD = 115200
+BAND_CACHE = os.path.expanduser("~/.config/ats-mini/bandas-v{version}.json")
+
+# Faixas nominais (Hz) para escolher a banda certa ao sintonizar; o rádio confirma.
+# Radioamador primeiro, depois radiodifusão; "ALL" é o último recurso.
+BAND_GUESS = [
+    ("160M", 1_800_000, 2_000_000), ("80M", 3_500_000, 4_000_000), ("40M", 7_000_000, 7_300_000),
+    ("30M", 10_100_000, 10_150_000), ("20M", 14_000_000, 14_350_000), ("17M", 18_068_000, 18_168_000),
+    ("15M", 21_000_000, 21_450_000), ("12M", 24_890_000, 24_990_000), ("10M", 28_000_000, 29_700_000),
+    ("CB", 26_000_000, 28_000_000), ("VHF", 64_000_000, 108_000_000),
+    ("MW1", 520_000, 1_710_000), ("MW2", 520_000, 1_710_000), ("MW3", 520_000, 1_710_000),
+    ("LW", 150_000, 520_000), ("120M", 2_300_000, 2_500_000), ("90M", 3_200_000, 3_400_000),
+    ("75M", 3_900_000, 4_000_000), ("60M", 4_750_000, 5_060_000), ("49M", 5_900_000, 6_200_000),
+    ("41M", 7_200_000, 7_450_000), ("31M", 9_400_000, 9_900_000), ("25M", 11_600_000, 12_100_000),
+    ("22M", 13_570_000, 13_870_000), ("19M", 15_100_000, 15_800_000), ("16M", 17_480_000, 17_900_000),
+    ("15M", 18_900_000, 19_020_000), ("13M", 21_450_000, 21_850_000), ("11M", 25_670_000, 26_100_000),
+]
+
+
+def band_candidates(hz: int) -> list[str]:
+    names = []
+    for name, lo, hi in BAND_GUESS:
+        if lo <= hz <= hi and name not in names:
+            names.append(name)
+    return names + ["ALL"]
 STATUS_RE = re.compile(r"^\d+,\d+,-?\d+,-?\d+,[^,]*,[^,]*,[^,]*,[^,]*,\d+,\d+,\d+,\d+,\d+,[\d.]+,\d+$")
 
 
@@ -105,6 +131,7 @@ class ATSMini:
         self._log_on = self._detect_log()
         self._log_was_on = self._log_on
         self.on_status = None  # callback opcional chamado a cada status lido
+        self._band_order: list[str] | None = None
 
     # ---------- baixo nível ----------
     def close(self):
@@ -216,7 +243,7 @@ class ATSMini:
             st = self.status()
         raise ValueError(f"modo {name!r} não disponível na banda {st.band}")
 
-    # ---------- sintonia (v2.27 não tem comando direto: gira o encoder) ----------
+    # ---------- sintonia ----------
     def stable_status(self, timeout: float = 60.0) -> Status:
         """Espera o rádio terminar de processar comandos (frequência parada).
         O firmware processa ~26 passos de encoder por segundo."""
@@ -236,9 +263,112 @@ class ATSMini:
             time.sleep(0.05)
         time.sleep(abs(n) / 25)  # tempo de processamento do firmware
 
-    def tune(self, target_hz: int, verbose=False) -> Status:
-        """Sintoniza dentro da banda atual. Em saltos grandes sobe o passo de
-        sintonia, aproxima e volta descendo até o passo original."""
+    def tune(self, target_hz: int, verbose=False, change_band=True) -> Status:
+        """Sintoniza em target_hz. Firmware >= 2.34: comando F (instantâneo); se a
+        frequência estiver fora da banda atual, procura uma banda que a aceite.
+        Firmware antigo: gira o encoder (só dentro da banda atual)."""
+        st = self.status()
+        if st.version < 234:
+            return self._tune_encoder(target_hz, verbose)
+        specific = band_candidates(target_hz)[:-1]
+        if not change_band or not specific or st.band in specific:
+            done = self._tune_direct(target_hz)   # fica na banda atual se ela serve
+            if done:
+                return done
+        if not change_band:
+            raise ValueError(f"{target_hz / 1e3:.3f} kHz está fora da banda {st.band}")
+        tried = {st.band} if (not specific or st.band in specific) else set()
+        for name in band_candidates(target_hz):
+            if name in tried:
+                continue
+            tried.add(name)
+            st = self.goto_band_fast(name)
+            if st is None:
+                continue
+            if verbose:
+                print(f"  banda {st.band}")
+            done = self._tune_direct(target_hz)
+            if done:
+                return done
+        # último recurso: testa todas as bandas
+        for name in self.band_order():
+            if name in tried:
+                continue
+            tried.add(name)
+            if self.goto_band_fast(name) and self._tune_direct(target_hz):
+                return self.status()
+        raise ValueError(f"nenhuma banda aceita {target_hz / 1e3:.3f} kHz")
+
+    # ---------- mapa de bandas ----------
+    def band_order(self) -> list[str]:
+        """Sequência de bandas do rádio (aprendida uma vez e guardada em disco)."""
+        if self._band_order:
+            return self._band_order
+        st = self.status()
+        path = BAND_CACHE.format(version=st.version)
+        try:
+            with open(path) as f:
+                order = json.load(f)
+            if st.band in order:
+                self._band_order = order
+                return order
+        except (OSError, ValueError):
+            pass
+        order = [st.band]
+        for _ in range(80):
+            self.band(1)
+            nxt = self.status()
+            if nxt.band == order[0]:
+                break
+            order.append(nxt.band)
+        self.stable_status()
+        self._band_order = order
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                json.dump(order, f)
+        except OSError:
+            pass
+        return order
+
+    def goto_band_fast(self, name: str) -> "Status | None":
+        """Vai para a banda pelo caminho mais curto; None se ela não existir."""
+        order = self.band_order()
+        st = self.status()
+        if st.band == name:
+            return st
+        if name not in order or st.band not in order:
+            return None
+        n = len(order)
+        cur = order.index(st.band)
+        best = None
+        for i, b in enumerate(order):
+            if b == name:
+                fwd = (i - cur) % n
+                d = fwd if fwd <= n - fwd else -(n - fwd)
+                if best is None or abs(d) < abs(best):
+                    best = d
+        self.band(best)
+        st = self.stable_status()
+        for _ in range(3):  # corrige se algum comando se perdeu
+            if st.band == name:
+                return st
+            self.band(1)
+            st = self.status()
+        return st if st.band == name else None
+
+    def _tune_direct(self, target_hz: int) -> "Status | None":
+        """Comando F (firmware >= 2.34). Devolve None se o rádio não aceitou
+        (o firmware ignora frequências fora da banda atual)."""
+        self.send(f"F{int(target_hz)}\r")
+        time.sleep(0.3)
+        st = self.stable_status()
+        res = 10_000 if st.mode == "FM" else (1000 if st.mode == "AM" else 10)
+        return st if abs(st.hz - target_hz) <= res else None
+
+    def _tune_encoder(self, target_hz: int, verbose=False) -> Status:
+        """Sintoniza dentro da banda atual girando o encoder. Em saltos grandes sobe
+        o passo de sintonia, aproxima e volta descendo até o passo original."""
         st = self.stable_status()
         orig_step = st.step
         raised = 0

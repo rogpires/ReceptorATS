@@ -13,7 +13,7 @@
   <img alt="macOS" src="https://img.shields.io/badge/macOS-12%2B-black?logo=apple">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white">
   <img alt="Qt" src="https://img.shields.io/badge/UI-PySide6%20%2B%20pyqtgraph-41CD52?logo=qt&logoColor=white">
-  <img alt="Firmware" src="https://img.shields.io/badge/firmware%20ATS--Mini-v2.27-orange">
+  <img alt="Firmware" src="https://img.shields.io/badge/firmware%20ATS--Mini-v2.27%20a%20v2.51-orange">
   <img alt="Licença MIT" src="https://img.shields.io/badge/licen%C3%A7a-MIT-blue">
 </p>
 
@@ -53,14 +53,16 @@ O ATS Mini não envia amostras de RF (IQ) pela USB. A porta serial só informa f
 
 - **Waterfall:** vem do **áudio demodulado**, como nos programas de FT8. Em SSB, cada Hz de áudio corresponde a um Hz de RF, então o eixo mostra a frequência real dos sinais. O mais indicado é ligar a saída de fone do rádio numa placa de som USB. O microfone de uma webcam perto do alto-falante também funciona.
 - **Varredura RF:** usa o RSSI do próprio SI4732, ponto a ponto. Leva cerca de 1 s por ponto, porque o firmware envia o status a cada 500 ms.
-- **Sintonia direta:** o firmware v2.27 não tem comando para definir a frequência. O app gira o encoder pela serial, a cerca de 26 passos por segundo. Em saltos grandes ele sobe o passo temporariamente (por exemplo 5k → 1k → 500 → 50 Hz), confere o resultado e volta ao passo original.
+- **Sintonia direta:** no firmware **v2.34 ou mais novo**, o app usa o comando `F` e sintoniza na hora. Como o rádio só aceita o `F` dentro da banda atual, o app escolhe sozinho a banda certa (por exemplo 7,074 MHz → 40M em LSB, 99,5 MHz → VHF em FM). Ele aprende uma vez a ordem das bandas do rádio, guarda em `~/.config/ats-mini/`, e vai pelo caminho mais curto.
+- **Firmware antigo (v2.27 a v2.33):** não há comando de frequência. O app gira o encoder pela serial, a cerca de 26 passos por segundo. Em saltos grandes ele sobe o passo temporariamente (por exemplo 5k → 1k → 500 → 50 Hz), confere o resultado e volta ao passo original. Nesse modo a sintonia só funciona dentro da banda atual.
 
 ## Requisitos
 
 - macOS 12 ou mais novo, Intel ou Apple Silicon
 - Python 3.9+
 - Xcode Command Line Tools (`xcode-select --install`), só para gerar o `.app`
-- ATS Mini com firmware [ATS-Mini](https://github.com/esp32-si4732/ats-mini) **v2.27**, ligado por USB-C
+- ATS Mini com firmware [ATS-Mini](https://github.com/esp32-si4732/ats-mini) **v2.27 ou mais novo** (testado na v2.27 e na v2.51), ligado por USB-C
+- No firmware **v2.34 ou mais novo**, o controle pela USB vem desligado: ative no rádio em **Settings › USB Port › Ad hoc**
 - Opcional: placa de som USB e um cabo P2 da saída de fone do rádio para a entrada da placa
 
 ## Instalação
@@ -88,6 +90,29 @@ O script cria o **ATS Mini Control.app** em `~/Applications`, com ícone, e uma 
 
 Na primeira vez, o macOS pede acesso ao **microfone**: clique em **Permitir**. Isso é a entrada de áudio do waterfall. Se você mudar o código, rode o `build_app.py` de novo para atualizar o app.
 
+## Atualizar o firmware do rádio
+
+Resumo do que funcionou aqui, da v2.27 para a v2.51. Guia oficial: <https://esp32-si4732.github.io/ats-mini/flash.html>.
+
+```bash
+.venv/bin/pip install esptool
+mkdir -p backups
+
+# 1. backup das memórias e do firmware atual
+.venv/bin/python ats_mini.py mem > backups/memorias.txt
+.venv/bin/esptool.py --chip esp32s3 --port /dev/cu.usbmodemXXXX read_flash 0x0 ALL backups/firmware-antigo.bin
+
+# 2. tipo de PSRAM: "Embedded PSRAM 8MB" indica a variante OSPI
+.venv/bin/esptool.py --chip esp32s3 --port /dev/cu.usbmodemXXXX flash_id
+
+# 3. grava a imagem completa (apaga as configurações, que já seriam resetadas)
+.venv/bin/esptool.py --chip esp32s3 --port /dev/cu.usbmodemXXXX --baud 921600 write_flash 0x0 ats-mini.ino.merged.bin
+```
+
+- Baixe o `.zip` da variante certa (OSPI ou QSPI) em <https://github.com/esp32-si4732/ats-mini/releases>.
+- **Use o `merged.bin`.** Gravar só os arquivos separados por cima da v2.27 deixou o rádio reiniciando em loop (`assert failed: lfs_fs_grow_`), porque a área de arquivos antiga tem um tamanho incompatível. A imagem completa sobrescreve essa área e resolve.
+- Depois de gravar: confira a PSRAM em **Settings › About**, ative **Settings › USB Port › Ad hoc** e regrave as memórias, linha por linha, com `ats_mini.py memset` ou o comando `#`.
+
 ## Uso
 
 ### Atalhos
@@ -104,7 +129,7 @@ Na primeira vez, o macOS pede acesso ao **microfone**: clique em **Permitir**. I
 
 ```bash
 .venv/bin/python ats_mini.py status         # estado atual
-.venv/bin/python ats_mini.py tune 7.074M    # sintoniza (dentro da banda atual)
+.venv/bin/python ats_mini.py tune 7.074M    # sintoniza (troca de banda sozinho no firmware v2.34+)
 .venv/bin/python ats_mini.py band 20M       # vai para a banda pelo nome
 .venv/bin/python ats_mini.py mode USB
 .venv/bin/python ats_mini.py vol 40
@@ -126,9 +151,9 @@ with ATSMini() as radio:          # acha /dev/cu.usbmodem* sozinho
     print(st.freq_text(), st.rssi, st.snr)
 ```
 
-## Protocolo serial (firmware v2.27)
+## Protocolo serial
 
-USB CDC a 115200 baud. Comandos de um caractere:
+USB CDC a 115200 baud. Comandos de um caractere (v2.27; os da v2.34+ estão na tabela seguinte):
 
 | Tecla | Ação | Tecla | Ação |
 |:-:|---|:-:|---|
@@ -140,6 +165,15 @@ USB CDC a 115200 baud. Comandos de um caractere:
 | `I` / `i` | calibração + / − | `t` | liga/desliga o log de status |
 | `$` | lista as memórias | `#` | grava memória: `#NN,BANDA,FREQ_HZ,MODO\r` |
 | `C` | captura a tela (BMP em hexadecimal) | | |
+
+Novidades da v2.34 em diante (detalhes na [documentação oficial](https://esp32-si4732.github.io/ats-mini/remote.html)):
+
+| Comando | Ação |
+|:-:|---|
+| `F<Hz>` + Enter | sintoniza direto na frequência, por exemplo `F7074000`. É ignorado se a frequência estiver fora da banda atual |
+| `E` | toque longo no encoder |
+| `c` | captura a tela em BMP binário, com metade dos bytes do `C` |
+| `#NN,BANDA,FREQ_HZ,MODO,NOME` | grava memória com nome opcional, de até 9 caracteres (v2.42+) |
 
 Linha de status (a cada 500 ms com o log ligado):
 
@@ -181,9 +215,15 @@ Rode `ls /dev/cu.usbmodem*`. Se nada aparecer, troque o cabo USB-C (alguns só c
 </details>
 
 <details>
+<summary><b>O app não conecta depois de atualizar o firmware</b></summary>
+
+Desde a v2.34 o controle pela USB vem desligado. No rádio, ative **Settings › USB Port › Ad hoc**.
+</details>
+
+<details>
 <summary><b>"A frequência deu a volta no limite da banda"</b></summary>
 
-O comando `tune` só sintoniza dentro da banda atual. Troque a banda antes, por exemplo com `band 20M`.
+Só acontece em firmware anterior à v2.34, em que o `tune` sintoniza apenas dentro da banda atual. Troque a banda antes (por exemplo `band 20M`) ou atualize o firmware.
 </details>
 
 <details>

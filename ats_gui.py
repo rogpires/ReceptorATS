@@ -170,9 +170,10 @@ def do_scan(radio: ATSMini, start_hz, end_hz, step_desc, emit, cancel: threading
 
 
 def do_goto_memory(radio: ATSMini, band, hz, mode):
-    radio.goto_band(band)
+    if radio.status().version < 234 or radio.goto_band_fast(band) is None:
+        radio.goto_band(band)
     radio.goto_mode(mode)
-    return radio.tune(hz)
+    return radio.tune(hz, change_band=False)
 
 
 # =====================================================================
@@ -1117,11 +1118,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"Clique para sintonizar funciona em LSB/USB (em {st.mode} o eixo é só áudio)", 5000)
             return
         x = self.spec_plot.vb.mapSceneToView(ev.scenePos()).x()
-        try:
-            step = step_hz(st)
-        except ValueError:
-            step = 50
-        step = min(step, 1000)
+        if st.version >= 234:
+            step = 10                      # comando F: sintonia direta com precisão de Hz
+        else:
+            try:
+                step = step_hz(st)
+            except ValueError:
+                step = 50
+            step = min(step, 1000)
         target = int(round((st.hz + x) / step) * step)
         ev.accept()
         self._cmd(lambda r: r.tune(target), f"Sintonizando {target / 1e3:.3f} kHz")
