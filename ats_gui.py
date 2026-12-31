@@ -60,7 +60,14 @@ class RadioWorker(QtCore.QThread):
         super().__init__()
         self.q: queue.Queue = queue.Queue()
         self._stop = False
+        self._reconnect = False
+        self.target = None          # None = USB automático; ou endereço Wi-Fi do rádio
         self.cancel = threading.Event()
+
+    def set_target(self, target):
+        self.target = target or None
+        self._reconnect = True
+        self.cancel.set()
 
     def submit(self, fn, tag: str = "", label: str = ""):
         self.q.put((fn, tag, label))
@@ -77,8 +84,9 @@ class RadioWorker(QtCore.QThread):
 
     def run(self):
         while not self._stop:
+            self._reconnect = False
             try:
-                radio = ATSMini()
+                radio = ATSMini(self.target)
             except BaseException as e:  # find_port usa SystemExit
                 self.disconnected.emit(str(e))
                 self._sleep(2)
@@ -99,7 +107,7 @@ class RadioWorker(QtCore.QThread):
     def _loop(self, radio: ATSMini):
         radio._set_log(True)
         buf = b""
-        while not self._stop:
+        while not self._stop and not self._reconnect:
             try:
                 fn, tag, label = self.q.get_nowait()
             except queue.Empty:
@@ -437,6 +445,7 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.resize(1280, 860)
 
+        self.worker.target = self._conn_target()
         self.worker.start()
         QtCore.QTimer.singleShot(300, self._start_audio)
 
@@ -499,6 +508,21 @@ class MainWindow(QtWidgets.QMainWindow):
 
         right = QtWidgets.QVBoxLayout()
         right.addWidget(self.conn_badge, 0, Qt.AlignRight)
+        conn = QtWidgets.QHBoxLayout()
+        self.conn_mode = QtWidgets.QComboBox()
+        self.conn_mode.addItems(["USB", "Wi-Fi"])
+        self.conn_host = QtWidgets.QLineEdit(placeholderText="ats-mini.local")
+        self.conn_host.setFixedWidth(130)
+        self.conn_host.setText(self.settings.value("wifi_host", "ats-mini.local"))
+        self.conn_mode.setCurrentText(self.settings.value("conn_mode", "USB"))
+        self.conn_host.setVisible(self.conn_mode.currentText() == "Wi-Fi")
+        self.conn_mode.currentTextChanged.connect(self._conn_changed)
+        self.conn_host.returnPressed.connect(self._conn_changed)
+        conn.addStretch(1)
+        conn.addWidget(QtWidgets.QLabel("Conexão:"))
+        conn.addWidget(self.conn_mode)
+        conn.addWidget(self.conn_host)
+        right.addLayout(conn)
         goto = QtWidgets.QHBoxLayout()
         self.freq_edit = QtWidgets.QLineEdit(placeholderText="7.074M, 7074k…")
         self.freq_edit.setFixedWidth(150)
@@ -819,11 +843,27 @@ class MainWindow(QtWidgets.QMainWindow):
         w.result.connect(self._on_result)
         w.scan_point.connect(self._on_scan_point)
 
+    def _conn_target(self):
+        if self.conn_mode.currentText() == "Wi-Fi":
+            return self.conn_host.text().strip() or "ats-mini.local"
+        return None
+
+    def _conn_changed(self, *_):
+        wifi = self.conn_mode.currentText() == "Wi-Fi"
+        self.conn_host.setVisible(wifi)
+        self.settings.setValue("conn_mode", self.conn_mode.currentText())
+        self.settings.setValue("wifi_host", self.conn_host.text().strip())
+        self.conn_badge.setText("● conectando…")
+        self.conn_badge.setStyleSheet(f"color: {AMBER};")
+        self.last = None
+        self.worker.set_target(self._conn_target())
+
     def _cmd(self, fn, label="", tag=""):
         self.worker.submit(fn, tag, label)
 
     def _on_connected(self, port):
-        self.conn_badge.setText(f"● conectado  {os.path.basename(port)}")
+        via = "Wi-Fi" if ":" in port and not port.startswith("/dev/") else "USB"
+        self.conn_badge.setText(f"● conectado via {via}  {os.path.basename(port)}")
         self.conn_badge.setStyleSheet(f"color: {GREEN};")
         self.statusBar().showMessage("Rádio conectado", 4000)
 

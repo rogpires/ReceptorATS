@@ -16,6 +16,7 @@ import glob
 import json
 import os
 import re
+import socket
 import sys
 import time
 from dataclasses import dataclass
@@ -123,11 +124,88 @@ def parse_freq(text: str) -> int:
     return round(value * 1e3)
 
 
+TCP_PORT = 60000
+
+
+class TcpLink:
+    """Conexão TCP com o rádio (firmware >= 2.39, Settings › TCP Port › Ad hoc) com a
+    mesma interface que o ATSMini usa do pyserial. O protocolo é o mesmo da USB."""
+
+    def __init__(self, host: str, port: int = TCP_PORT, timeout: float = 0.2):
+        self.port = f"{host}:{port}"
+        self.timeout = timeout
+        self._buf = b""
+        try:
+            self.sock = socket.create_connection((host, port), timeout=5)
+        except OSError as e:
+            raise ConnectionError(f"não consegui conectar em {self.port}: {e}. "
+                                  "Confira Settings › Wi-Fi e Settings › TCP Port › Ad hoc no rádio") from e
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.is_open = True
+
+    def _pump(self, timeout: float) -> bool:
+        self.sock.settimeout(timeout if timeout > 0 else 0.0)
+        try:
+            data = self.sock.recv(65536)
+        except (BlockingIOError, socket.timeout):
+            return False
+        if not data:
+            raise ConnectionError("o rádio fechou a conexão TCP")
+        self._buf += data
+        return True
+
+    @property
+    def in_waiting(self) -> int:
+        while self._pump(0):
+            pass
+        return len(self._buf)
+
+    def read(self, n: int = 1) -> bytes:
+        if not self._buf:
+            self._pump(self.timeout)
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def readline(self) -> bytes:
+        end = time.monotonic() + self.timeout
+        while b"\n" not in self._buf and time.monotonic() < end:
+            self._pump(max(0.01, end - time.monotonic()))
+        i = self._buf.index(b"\n") + 1 if b"\n" in self._buf else len(self._buf)
+        out, self._buf = self._buf[:i], self._buf[i:]
+        return out
+
+    def write(self, data: bytes):
+        self.sock.sendall(data)
+
+    def flush(self):
+        pass
+
+    def reset_input_buffer(self):
+        while self._pump(0):
+            pass
+        self._buf = b""
+
+    def close(self):
+        if self.is_open:
+            self.sock.close()
+            self.is_open = False
+
+
+def is_network_target(port: str | None) -> bool:
+    return bool(port) and not port.startswith("/dev/")
+
+
 class ATSMini:
     def __init__(self, port: str | None = None):
-        self.port = port or find_port()
-        # DTR/RTS ficam no padrão: forçar False reinicia o ESP32-S3 do rádio
-        self.ser = serial.Serial(self.port, BAUD, timeout=0.2)
+        if is_network_target(port):
+            # Wi-Fi: "192.168.18.35", "ats-mini.local" ou "host:porta"
+            host, _, p = port.removeprefix("tcp://").partition(":")
+            self.ser = TcpLink(host, int(p) if p else TCP_PORT)
+            self.port = self.ser.port
+        else:
+            self.port = port or find_port()
+            # DTR/RTS ficam no padrão: forçar False reinicia o ESP32-S3 do rádio
+            self.ser = serial.Serial(self.port, BAUD, timeout=0.2)
         self._log_on = self._detect_log()
         self._log_was_on = self._log_on
         self.on_status = None  # callback opcional chamado a cada status lido
@@ -567,7 +645,8 @@ def run_command(radio: ATSMini, argv: list[str]):
 
 def main():
     p = argparse.ArgumentParser(description="Controle do ATS Mini pela serial")
-    p.add_argument("-p", "--port", help="porta serial (padrão: primeira /dev/cu.usbmodem*)")
+    p.add_argument("-p", "--port", help="porta serial (padrão: primeira /dev/cu.usbmodem*) "
+                   "ou endereço Wi-Fi do rádio, ex.: 192.168.18.35 ou ats-mini.local")
     p.add_argument("command", nargs=argparse.REMAINDER, help="comando (sem nada: modo interativo)")
     opts = p.parse_args()
 

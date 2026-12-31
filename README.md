@@ -35,7 +35,8 @@
 | 📡 **Varredura RF** | Mede o RSSI e o SNR passo a passo numa faixa da banda e mostra em barras. Clique numa barra para sintonizar |
 | 💾 **Memórias** | Lê as memórias do rádio. Duplo clique muda banda, modo e frequência |
 | 📸 **Tela do rádio** | Captura o display do ATS Mini e salva em PNG |
-| 🔌 **Reconexão** | Encontra o rádio sozinho e reconecta se o cabo sair |
+| 📶 **USB ou Wi-Fi** | Conecta pelo cabo ou pela rede (firmware v2.39+), com o mesmo protocolo e todos os recursos |
+| 🔌 **Reconexão** | Encontra o rádio sozinho e reconecta se a conexão cair |
 | ⌨️ **CLI** | `ats_mini.py` funciona sozinho no terminal, para scripts e automação |
 
 ## Como funciona
@@ -89,6 +90,29 @@ python3 -m venv .venv
 O script cria o **ATS Mini Control.app** em `~/Applications`, com ícone, e uma cópia do programa em `~/Library/Application Support/ATS Mini Control`. A cópia existe porque o macOS não deixa um app aberto pelo Finder ler a pasta Documentos. Depois é só abrir pelo Spotlight (⌘ Espaço, "ATS Mini").
 
 Na primeira vez, o macOS pede acesso ao **microfone**: clique em **Permitir**. Isso é a entrada de áudio do waterfall. Se você mudar o código, rode o `build_app.py` de novo para atualizar o app.
+
+## Controle pelo Wi-Fi
+
+Com o firmware **v2.39 ou mais novo**, o rádio aceita o mesmo protocolo da USB pela rede, na porta TCP 60000. Para configurar:
+
+1. No rádio, escolha **Settings › Wi-Fi › AP Only**. No celular ou no Mac, conecte na rede `ATS-Mini` e abra `http://10.1.1.1`.
+2. Na página, clique em **Wi-Fi**, informe a rede e a senha da sua casa e salve.
+3. No rádio, mude para **Settings › Wi-Fi › Connect**. Ele passa a responder em `http://ats-mini.local`.
+4. Ative o controle remoto em **Settings › TCP Port › Ad hoc**.
+
+No app, escolha **Conexão: Wi-Fi** e informe `ats-mini.local` ou o IP do rádio. Na linha de comando, use `-p`:
+
+```bash
+.venv/bin/python ats_mini.py -p ats-mini.local tune 7.074M
+```
+
+Cuidados:
+
+- **Bateria:** com Wi-Fi o consumo sobe de cerca de 100 mA para cerca de 170 mA.
+- **Segurança:** a porta TCP não tem senha nem criptografia. Use só em rede de confiança.
+- **Bluetooth:** a documentação do firmware desaconselha ligar Bluetooth e Wi-Fi juntos.
+- **Captura de tela:** pelo Wi-Fi leva cerca de 9 s, contra 2 s pela USB.
+- **Waterfall:** vem do áudio do rádio, então continua precisando do som chegando ao Mac.
 
 ## Atualizar o firmware do rádio
 
