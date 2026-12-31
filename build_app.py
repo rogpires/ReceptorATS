@@ -114,8 +114,10 @@ def build_icns(png, icns):
 
 def install_runtime():
     os.makedirs(RUNTIME, exist_ok=True)
-    for name in ("ats_gui.py", "ats_mini.py"):
+    for name in ("ats_gui.py", "ats_mini.py", "web_server.py"):
         shutil.copy2(os.path.join(ROOT, name), os.path.join(RUNTIME, name))
+    shutil.rmtree(os.path.join(RUNTIME, "web"), ignore_errors=True)
+    shutil.copytree(os.path.join(ROOT, "web"), os.path.join(RUNTIME, "web"))
     os.makedirs(os.path.join(RUNTIME, "assets"), exist_ok=True)
     shutil.copy2(ICON_PNG, os.path.join(RUNTIME, "assets", "icon.png"))
     venv = os.path.join(RUNTIME, ".venv")

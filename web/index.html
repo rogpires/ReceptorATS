@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0e16">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>ATS Mini Control</title>
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<style>
+  :root {
+    --bg: #0a0e16; --panel: #111827; --panel2: #161f31; --border: #22304a;
+    --text: #d8e2f0; --muted: #7b8aa5; --accent: #38bdf8; --digits: #5eead4;
+    --amber: #fbbf24; --red: #f87171; --green: #4ade80;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 12px 12px 40px; display: grid; gap: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 12px 14px; }
+  .header { background: linear-gradient(135deg, #0f1a2b, #111827); display: grid; gap: 10px;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); align-items: center; }
+  @media (max-width: 760px) { .header { grid-template-columns: 1fr; } }
+  .badges { display: flex; gap: 6px; align-items: center; }
+  .badge { background: #1e293b; border-radius: 6px; padding: 2px 10px; font-weight: 700; }
+  .badge.accent { background: #0c4a6e; color: #bae6fd; }
+  .conn { margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .conn.ok { color: var(--green); } .conn.bad { color: var(--red); }
+  .freq { display: flex; align-items: baseline; gap: 8px; cursor: ns-resize; user-select: none; touch-action: none; }
+  .digits { font: 600 clamp(44px, 9vw, 76px)/1.05 ui-monospace, "SF Mono", Menlo, monospace;
+    color: var(--digits); text-shadow: 0 0 22px rgba(94, 234, 212, .45); letter-spacing: -1px; }
+  .unit { color: var(--muted); font-size: 20px; }
+  .meter-top { display: flex; justify-content: space-between; font-weight: 700; }
+  .meter-top span:last-child { color: var(--muted); font-weight: 400; }
+  .smeter { height: 16px; border-radius: 4px; margin: 6px 0 2px; position: relative;
+    background: repeating-linear-gradient(90deg, transparent 0 7px, var(--panel) 7px 9px),
+                linear-gradient(90deg, #14532d 0 62%, #4a3a0b 62% 80%, #4c1d1d 80%); }
+  .smeter .fill { position: absolute; inset: 0; border-radius: 4px; clip-path: inset(0 100% 0 0);
+    background: repeating-linear-gradient(90deg, transparent 0 7px, var(--panel) 7px 9px),
+                linear-gradient(90deg, var(--green) 0 62%, var(--amber) 62% 80%, var(--red) 80%);
+    transition: clip-path .25s; }
+  .smeter .peak { position: absolute; top: -2px; bottom: -2px; width: 2px; background: #fff; left: 0; transition: left .25s; }
+  .scale { display: flex; justify-content: space-between; color: var(--muted); font-size: 10px; padding: 0 2px; }
+  .stats { display: flex; justify-content: space-between; margin-top: 6px; }
+  .stats b { font-weight: 700; }
+  .tune { display: grid; grid-template-columns: auto auto 1fr auto auto auto; gap: 6px;
+    grid-template-areas: "r1 r2 fin go r3 r4"; }
+  #r1 { grid-area: r1; } #r2 { grid-area: r2; } #r3 { grid-area: r3; } #r4 { grid-area: r4; }
+  #fin { grid-area: fin; } #go { grid-area: go; }
+  @media (max-width: 560px) {
+    .tune { grid-template-columns: repeat(4, 1fr); grid-template-areas: "fin fin fin go" "r1 r2 r3 r4"; }
+  }
+  input[type=text] { background: #0d1422; border: 1px solid var(--border); border-radius: 8px;
+    color: var(--text); padding: 9px 10px; font-size: 16px; min-width: 0; }
+  button { background: #1e293b; border: 1px solid var(--border); color: var(--text); border-radius: 8px;
+    padding: 8px 12px; font-size: 15px; cursor: pointer; touch-action: manipulation; }
+  button:hover { background: #26354f; } button:active { background: var(--accent); color: #00121c; }
+  button.primary { background: #0369a1; border-color: #0284c7; color: #fff; font-weight: 600; }
+  .controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+  .ctl { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 6px 8px; }
+  .ctl h3 { margin: 0 0 4px; font-size: 10px; letter-spacing: 1px; color: var(--muted); text-align: center; font-weight: 600; }
+  .stepper { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 4px; }
+  .stepper span { text-align: center; font-weight: 600; font-size: 15px; }
+  .stepper button { padding: 4px 10px; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  .spec-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 6px; }
+  .spec-head h2 { margin: 0; font-size: 11px; letter-spacing: 1px; color: var(--muted); }
+  .spec-head label { color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 4px; }
+  .spec-head input[type=range] { width: 90px; }
+  #cursor { margin-left: auto; color: var(--digits); font: 12px ui-monospace, Menlo, monospace; }
+  .scope { position: relative; cursor: crosshair; touch-action: none; }
+  canvas { display: block; width: 100%; }
+  #spec { height: 120px; } #wf { height: 260px; image-rendering: pixelated; }
+  #axis { height: 22px; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 760px) { .grid2 { grid-template-columns: 1fr; } }
+  .mems { display: grid; gap: 4px; max-height: 300px; overflow: auto; margin-top: 8px; }
+  .mem { display: grid; grid-template-columns: 34px 52px 1fr 44px; gap: 6px; text-align: left; font-size: 14px; }
+  .mem .n { color: var(--muted); }
+  #shot { width: 100%; max-width: 480px; image-rendering: pixelated; border-radius: 6px; margin-top: 8px; display: none; }
+  #toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); background: #2a2110; color: var(--amber);
+    border: 1px solid #4a3a0b; border-radius: 10px; padding: 8px 14px; display: none; max-width: 90vw; z-index: 9; }
+  #busy { color: var(--amber); font-size: 12px; min-height: 16px; }
+</style>
+</head>
+<body>
+<main>
+  <section class="card header">
+    <div>
+      <div class="badges">
+        <span class="badge" id="band">—</span><span class="badge accent" id="mode">—</span>
+        <span class="conn" id="conn">conectando…</span>
+      </div>
+      <div class="freq" id="freqbox" title="Role ou arraste para sintonizar">
+        <span class="digits" id="freq">-----.---</span><span class="unit" id="unit">kHz</span>
+      </div>
+      <div id="busy"></div>
+    </div>
+    <div>
+      <div class="meter-top"><span id="stext">S0</span><span id="rssi">— dBµV</span></div>
+      <div class="smeter"><div class="fill" id="sfill"></div><div class="peak" id="speak"></div></div>
+      <div class="scale"><span>1</span><span>3</span><span>5</span><span>7</span><span>9</span><span>+20</span><span>+40</span></div>
+      <div class="stats"><span>SNR <b id="snr">—</b> dB</span><span>Bateria <b id="bat">—</b></span></div>
+    </div>
+  </section>
+
+  <section class="card tune">
+    <button id="r1" data-rot="-10">«</button><button id="r2" data-rot="-1">‹</button>
+    <input type="text" id="fin" placeholder="7.074M, 99.5M, 7074k…" inputmode="decimal" enterkeyhint="go">
+    <button class="primary" id="go">Sintonizar</button>
+    <button id="r3" data-rot="1">›</button><button id="r4" data-rot="10">»</button>
+  </section>
+
+  <section class="controls">
+    <div class="ctl"><h3>BANDA</h3><div class="stepper"><button data-c="band" data-d="-1">◀</button><span id="v-band">—</span><button data-c="band" data-d="1">▶</button></div></div>
+    <div class="ctl"><h3>MODO</h3><div class="stepper"><button data-c="mode" data-d="-1">◀</button><span id="v-mode">—</span><button data-c="mode" data-d="1">▶</button></div></div>
+    <div class="ctl"><h3>PASSO</h3><div class="stepper"><button data-c="step" data-d="-1">◀</button><span id="v-step">—</span><button data-c="step" data-d="1">▶</button></div></div>
+    <div class="ctl"><h3>FILTRO</h3><div class="stepper"><button data-c="bandwidth" data-d="-1">◀</button><span id="v-bw">—</span><button data-c="bandwidth" data-d="1">▶</button></div></div>
+    <div class="ctl"><h3>AGC/ATTEN</h3><div class="stepper"><button data-c="agc" data-d="-1">◀</button><span id="v-agc">—</span><button data-c="agc" data-d="1">▶</button></div></div>
+    <div class="ctl"><h3 id="vol-t">VOLUME</h3><input type="range" id="vol" min="0" max="63"></div>
+  </section>
+
+  <section class="card">
+    <div class="spec-head">
+      <h2>ESPECTRO · WATERFALL</h2>
+      <label>Nível <input type="range" id="lvl" min="-30" max="30" value="0"></label>
+      <label>Contraste <input type="range" id="rng" min="15" max="90" value="45" style="direction: rtl"></label>
+      <span id="cursor"></span>
+    </div>
+    <div class="scope" id="scope">
+      <canvas id="spec"></canvas>
+      <canvas id="wf"></canvas>
+      <canvas id="axis"></canvas>
+    </div>
+    <div class="hint" id="wfhint">Em LSB/USB, toque ou clique num sinal para sintonizar. O waterfall vem do áudio que chega ao Mac.</div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <div class="spec-head"><h2>MEMÓRIAS</h2><button id="loadmem" style="margin-left:auto">Ler do rádio</button></div>
+      <div class="mems" id="mems"></div>
+    </div>
+    <div class="card">
+      <div class="spec-head"><h2>TELA DO RÁDIO</h2><button id="shotbtn" style="margin-left:auto">Capturar</button></div>
+      <img id="shot" alt="Tela do ATS Mini">
+    </div>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+let st = null, peak = 0, rowMeta = null;
+
+// ---------- utilidades ----------
+function toast(msg, ms = 4000) {
+  const t = $('#toast'); t.textContent = msg; t.style.display = 'block';
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = 'none', ms);
+}
+async function cmd(c, arg) {
+  try {
+    const r = await fetch('/api/cmd', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ cmd: c, arg }) });
+    const j = await r.json();
+    if (!j.ok) toast('⚠︎ ' + j.error);
+    return j;
+  } catch (e) { toast('⚠︎ sem conexão com o app do Mac'); }
+}
+const sFrac = r => r <= 34 ? 0.62 * Math.max(r, 0) / 34 : 0.62 + 0.38 * Math.min(r - 34, 40) / 40;
+const sText = r => r <= 34 ? 'S' + Math.max(0, Math.min(9, Math.round(r / 34 * 9))) : 'S9+' + Math.round(r - 34);
+const isSSB = () => st && (st.mode === 'USB' || st.mode === 'LSB');
+
+// ---------- status ----------
+function render() {
+  if (!st) return;
+  let f, u = 'kHz';
+  if (st.mode === 'FM') { f = (st.hz / 1e6).toFixed(2); u = 'MHz'; }
+  else if (isSSB()) f = (st.hz / 1e3).toFixed(3);
+  else f = String(st.frequency);
+  $('#freq').textContent = f; $('#unit').textContent = u;
+  $('#band').textContent = $('#v-band').textContent = st.band;
+  $('#mode').textContent = $('#v-mode').textContent = st.mode;
+  $('#v-step').textContent = st.step; $('#v-bw').textContent = st.bandwidth;
+  $('#v-agc').textContent = st.agc === 0 ? 'AGC' : st.agc;
+  if (!volDrag) { $('#vol').value = st.volume; $('#vol-t').textContent = 'VOLUME  ' + st.volume; }
+  peak = Math.max(peak - 1.5, st.rssi);
+  $('#sfill').style.clipPath = `inset(0 ${100 - sFrac(st.rssi) * 100}% 0 0)`;
+  $('#speak').style.left = (sFrac(peak) * 100) + '%';
+  $('#stext').textContent = sText(st.rssi); $('#rssi').textContent = st.rssi + ' dBµV';
+  $('#snr').textContent = st.snr;
+  const pct = Math.max(0, Math.min(100, Math.round((st.voltage - 3.3) / (4.15 - 3.3) * 100)));
+  $('#bat').textContent = st.voltage.toFixed(2) + ' V (' + pct + '%)' + (st.voltage > 4.25 ? ' ⚡︎' : '');
+  drawAxis();
+}
+
+const es = new EventSource('/events');
+es.addEventListener('status', e => { const prev = st; st = JSON.parse(e.data);
+  if (prev && prev.mode !== st.mode) clearWf(); else if (prev && prev.hz !== st.hz) shiftWf(st.hz - prev.hz);
+  render(); });
+es.addEventListener('conn', e => { const t = JSON.parse(e.data).text, c = $('#conn');
+  c.textContent = '● ' + t; c.className = 'conn ' + (t.startsWith('conectado') ? 'ok' : 'bad'); });
+es.addEventListener('busy', e => { const l = JSON.parse(e.data).label; $('#busy').textContent = l ? '⏳ ' + l + '…' : ''; });
+es.addEventListener('error', e => { if (e.data) toast('⚠︎ ' + JSON.parse(e.data).text); });
+es.addEventListener('wf', e => addRow(JSON.parse(e.data)));
+es.onerror = () => { const c = $('#conn'); c.textContent = '● app do Mac fora do ar: tentando…'; c.className = 'conn bad'; };
+
+// ---------- sintonia ----------
+let pendingRot = 0, rotTimer = null, rotBusy = false;
+function queueRot(n) {
+  pendingRot += n;
+  if (!rotTimer) rotTimer = setTimeout(flushRot, 120);
+}
+async function flushRot() {
+  rotTimer = null;
+  if (rotBusy) { rotTimer = setTimeout(flushRot, 120); return; }
+  const n = pendingRot; pendingRot = 0;
+  if (!n) return;
+  rotBusy = true; await cmd('rotate', n); rotBusy = false;
+}
+document.querySelectorAll('[data-rot]').forEach(b => b.onclick = () => queueRot(+b.dataset.rot));
+document.querySelectorAll('[data-c]').forEach(b => b.onclick = () => cmd(b.dataset.c, +b.dataset.d));
+const goFreq = () => { const v = $('#fin').value.trim(); if (v) { cmd('tune', v); $('#fin').value = ''; $('#fin').blur(); } };
+$('#go').onclick = goFreq;
+$('#fin').addEventListener('keydown', e => { if (e.key === 'Enter') goFreq(); });
+let wheelAcc = 0;
+function onWheel(e) {
+  e.preventDefault();
+  wheelAcc += (e.deltaY || e.deltaX) / -100;
+  const n = Math.trunc(wheelAcc);
+  if (n) { wheelAcc -= n; queueRot(n * (e.shiftKey ? 10 : 1)); }
+}
+$('#freqbox').addEventListener('wheel', onWheel, { passive: false });
+$('#scope').addEventListener('wheel', onWheel, { passive: false });
+// arrastar a frequência na tela de toque: 12 px = 1 passo
+let dragY = null;
+$('#freqbox').addEventListener('pointerdown', e => { dragY = e.clientY; e.target.setPointerCapture?.(e.pointerId); });
+$('#freqbox').addEventListener('pointermove', e => {
+  if (dragY === null) return;
+  const n = Math.trunc((dragY - e.clientY) / 12);
+  if (n) { dragY -= n * 12; queueRot(n); }
+});
+['pointerup', 'pointercancel'].forEach(ev => $('#freqbox').addEventListener(ev, () => dragY = null));
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.target.type === 'text') return;
+  const k = { ArrowRight: 1, ArrowLeft: -1, ArrowUp: 10, ArrowDown: -10 }[e.key];
+  if (k) { e.preventDefault(); queueRot(k); }
+  if (e.key === 'PageUp') cmd('band', 1);
+  if (e.key === 'PageDown') cmd('band', -1);
+});
+let volDrag = false;
+$('#vol').addEventListener('input', e => { volDrag = true; $('#vol-t').textContent = 'VOLUME  ' + e.target.value; });
+$('#vol').addEventListener('change', async e => { await cmd('volume', +e.target.value); volDrag = false; });
+
+// ---------- waterfall ----------
+const ROWS = 300;
+const wf = $('#wf'), wctx = wf.getContext('2d');
+const spec = $('#spec'), sctx = spec.getContext('2d');
+const axis = $('#axis'), actx = axis.getContext('2d');
+let floor = null, smooth = null, peakHold = null, nBins = 0;
+const LUT = (() => {  // aproximação polinomial do mapa de cores "turbo"
+  const c = v => Math.max(0, Math.min(255, Math.round(v))), out = [];
+  for (let i = 0; i < 256; i++) {
+    const x = i / 255;
+    out.push([
+      c(34.61 + x * (1172.33 + x * (-10793.56 + x * (33300.12 + x * (-38394.49 + x * 14825.05))))),
+      c(23.31 + x * (557.33 + x * (1225.33 + x * (-3574.96 + x * (1073.77 + x * 707.56))))),
+      c(27.2 + x * (3211.1 + x * (-15327.97 + x * (27814 + x * (-22569.18 + x * 6838.66))))),
+    ]);
+  }
+  return out;
+})();
+function clearWf() { wctx.fillStyle = '#0d1422'; wctx.fillRect(0, 0, wf.width, wf.height); smooth = peakHold = null; }
+function shiftWf(deltaHz) {  // mantém os sinais antigos alinhados quando a frequência muda
+  if (!rowMeta || !nBins) return;
+  const n = Math.round(deltaHz / rowMeta.bin_hz);
+  if (!n) return;
+  if (Math.abs(n) >= nBins) return clearWf();
+  const img = wctx.getImageData(0, 0, nBins, ROWS);
+  clearWf(); wctx.putImageData(img, -n, 0);
+}
+function sizeCanvases() {
+  const dpr = window.devicePixelRatio || 1;
+  for (const c of [spec, axis]) { c.width = c.clientWidth * dpr; c.height = c.clientHeight * dpr; }
+  drawAxis();
+}
+window.addEventListener('resize', sizeCanvases);
+function addRow(d) {
+  rowMeta = d;
+  const raw = atob(d.row), n = raw.length;
+  let db = new Float32Array(n);
+  for (let i = 0; i < n; i++) db[i] = d.db_min + raw.charCodeAt(i) / 255 * (d.db_max - d.db_min);
+  if (st && st.mode === 'LSB') db.reverse();
+  if (n !== nBins) { nBins = n; wf.width = n; wf.height = ROWS; clearWf(); sizeCanvases(); }
+  const sorted = Float32Array.from(db).sort();
+  const fl = sorted[Math.floor(n * 0.3)];
+  floor = floor === null ? fl : 0.95 * floor + 0.05 * fl;
+  const lo = floor - 6 + +$('#lvl').value, hi = lo + +$('#rng').value;
+  wctx.drawImage(wf, 0, 0, n, ROWS - 1, 0, 1, n, ROWS - 1);
+  const row = wctx.createImageData(n, 1);
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(0, Math.min(255, Math.round((db[i] - lo) / (hi - lo) * 255)));
+    const [r, g, b] = LUT[v];
+    row.data[i * 4] = r; row.data[i * 4 + 1] = g; row.data[i * 4 + 2] = b; row.data[i * 4 + 3] = 255;
+  }
+  wctx.putImageData(row, 0, 0);
+  if (!smooth || smooth.length !== n) { smooth = Float32Array.from(db); peakHold = Float32Array.from(db); }
+  for (let i = 0; i < n; i++) { smooth[i] = 0.55 * smooth[i] + 0.45 * db[i]; peakHold[i] = Math.max(peakHold[i] - 0.35, smooth[i]); }
+  drawSpectrum(lo - 6, hi + 18);
+}
+function bwHz() {
+  if (!st) return 0;
+  const b = st.bandwidth.toLowerCase();
+  const v = parseFloat(b); return isNaN(v) ? 0 : (b.endsWith('k') ? v * 1000 : v);
+}
+function drawSpectrum(ymin, ymax) {
+  const W = spec.width, H = spec.height, n = smooth.length;
+  sctx.clearRect(0, 0, W, H);
+  const span = n * rowMeta.bin_hz, lsb = st && st.mode === 'LSB';
+  // faixa do filtro
+  const bw = bwHz();
+  if (bw && st && st.mode !== 'FM') {
+    const w = Math.min(1, (st.mode === 'AM' ? bw / 2 : bw) / span) * W;
+    sctx.fillStyle = 'rgba(94,234,212,.08)';
+    sctx.fillRect(lsb ? W - w : 0, 0, w, H);
+  }
+  sctx.strokeStyle = 'rgba(255,255,255,.06)'; sctx.lineWidth = 1;
+  for (let i = 1; i < 6; i++) { const x = i * W / 6; sctx.beginPath(); sctx.moveTo(x, 0); sctx.lineTo(x, H); sctx.stroke(); }
+  const y = v => H - (v - ymin) / (ymax - ymin) * H;
+  const path = new Path2D();
+  for (let i = 0; i < n; i++) { const x = (i + 0.5) / n * W; i ? path.lineTo(x, y(smooth[i])) : path.moveTo(x, y(smooth[i])); }
+  const fill = new Path2D(path); fill.lineTo(W, H); fill.lineTo(0, H); fill.closePath();
+  const g = sctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, 'rgba(56,189,248,.45)'); g.addColorStop(1, 'rgba(56,189,248,.02)');
+  sctx.fillStyle = g; sctx.fill(fill);
+  sctx.strokeStyle = '#38bdf8'; sctx.lineWidth = 1.6 * (window.devicePixelRatio || 1); sctx.stroke(path);
+  sctx.strokeStyle = 'rgba(251,191,36,.55)'; sctx.lineWidth = 1;
+  sctx.beginPath();
+  for (let i = 0; i < n; i++) { const x = (i + 0.5) / n * W; i ? sctx.lineTo(x, y(peakHold[i])) : sctx.moveTo(x, y(peakHold[i])); }
+  sctx.stroke();
+}
+function offsetAt(frac) {  // posição horizontal (0..1) -> deslocamento em Hz de RF (SSB) ou Hz de áudio
+  if (!rowMeta) return 0;
+  const span = nBins * rowMeta.bin_hz;
+  return st && st.mode === 'LSB' ? -(1 - frac) * span : frac * span;
+}
+function drawAxis() {
+  const W = axis.width, H = axis.height, dpr = window.devicePixelRatio || 1;
+  actx.clearRect(0, 0, W, H);
+  if (!rowMeta || !nBins) return;
+  actx.fillStyle = '#7b8aa5'; actx.font = `${11 * dpr}px -apple-system, sans-serif`; actx.textAlign = 'center';
+  for (let i = 1; i < 6; i++) {
+    const frac = i / 6, off = offsetAt(frac);
+    const label = isSSB() ? ((st.hz + off) / 1e3).toFixed(2) : Math.abs(off).toFixed(0) + ' Hz';
+    actx.fillText(label, frac * W, 15 * dpr);
+  }
+}
+const scope = $('#scope');
+scope.addEventListener('pointermove', e => {
+  if (!rowMeta) return;
+  const r = scope.getBoundingClientRect(), off = offsetAt((e.clientX - r.left) / r.width);
+  $('#cursor').textContent = isSSB() ? `${((st.hz + off) / 1e3).toFixed(3)} kHz · toque para sintonizar`
+                                     : `${Math.abs(off).toFixed(0)} Hz de áudio`;
+});
+scope.addEventListener('click', e => {
+  if (!rowMeta || !st) return;
+  if (!isSSB()) { toast(`Toque para sintonizar funciona em LSB/USB (agora: ${st.mode})`); return; }
+  const r = scope.getBoundingClientRect(), off = offsetAt((e.clientX - r.left) / r.width);
+  cmd('tune', Math.round((st.hz + off) / 10) * 10);
+});
+
+// ---------- memórias e tela ----------
+$('#loadmem').onclick = async () => {
+  $('#mems').textContent = 'Lendo…';
+  try {
+    const list = await (await fetch('/api/memories')).json();
+    if (list.error) throw new Error(list.error);
+    const box = $('#mems'); box.textContent = '';
+    for (const m of list) {
+      const b = document.createElement('button'); b.className = 'mem';
+      const f = m.mode === 'FM' ? (m.hz / 1e6).toFixed(2) + ' MHz' : (m.hz / 1e3).toFixed(3) + ' kHz';
+      b.innerHTML = `<span class="n">#${String(m.slot).padStart(2, '0')}</span><span>${m.band}</span><span>${f}${m.name ? ' · ' + m.name : ''}</span><span>${m.mode}</span>`;
+      b.onclick = () => cmd('memory', m);
+      box.appendChild(b);
+    }
+    if (!list.length) box.textContent = 'Nenhuma memória gravada.';
+  } catch (e) { $('#mems').textContent = ''; toast('⚠︎ ' + e.message); }
+};
+$('#shotbtn').onclick = () => {
+  const img = $('#shot'); $('#shotbtn').textContent = 'Capturando…';
+  img.onload = () => { img.style.display = 'block'; $('#shotbtn').textContent = 'Capturar'; };
+  img.onerror = () => { toast('⚠︎ falha na captura'); $('#shotbtn').textContent = 'Capturar'; };
+  img.src = '/api/screenshot?t=' + Date.now();
+};
+sizeCanvases(); clearWf();
+</script>
+</body>
+</html>

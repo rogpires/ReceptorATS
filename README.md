@@ -35,6 +35,7 @@
 | 📡 **Varredura RF** | Mede o RSSI e o SNR passo a passo numa faixa da banda e mostra em barras. Clique numa barra para sintonizar |
 | 💾 **Memórias** | Lê as memórias do rádio. Duplo clique muda banda, modo e frequência |
 | 📸 **Tela do rádio** | Captura o display do ATS Mini e salva em PNG |
+| 🌐 **Controle pelo navegador** | Celular, tablet ou outro computador da rede: frequência, S-meter, controles, waterfall com toque para sintonizar, memórias e tela do rádio |
 | 📶 **USB ou Wi-Fi** | Conecta pelo cabo ou pela rede (firmware v2.39+), com o mesmo protocolo e todos os recursos |
 | 🔌 **Reconexão** | Encontra o rádio sozinho e reconecta se a conexão cair |
 | ⌨️ **CLI** | `ats_mini.py` funciona sozinho no terminal, para scripts e automação |
@@ -113,6 +114,17 @@ Cuidados:
 - **Bluetooth:** a documentação do firmware desaconselha ligar Bluetooth e Wi-Fi juntos.
 - **Captura de tela:** pelo Wi-Fi leva cerca de 9 s, contra 2 s pela USB.
 - **Waterfall:** vem do áudio do rádio, então continua precisando do som chegando ao Mac.
+
+## Controle pelo navegador
+
+Clique em **🌐 Web** no topo do app. Ele passa a servir uma página de controle em `http://<ip-do-mac>:8073`; o endereço aparece ao lado do botão. Abra esse endereço em qualquer celular, tablet ou computador da mesma rede.
+
+- A página tem frequência, S-meter, SNR, bateria, banda, modo, passo, filtro, AGC, volume, digitação de frequência, memórias, captura da tela e o **waterfall**. Em LSB e USB, toque num sinal para sintonizar.
+- No celular, arraste a frequência para cima ou para baixo para sintonizar. No computador, use a roda do mouse ou as setas do teclado.
+- O app e a página funcionam juntos, sobre a mesma conexão com o rádio (USB ou Wi-Fi). Isso importa porque, pelo Wi-Fi, o rádio aceita um único cliente.
+- Na primeira vez, o macOS pode perguntar se o app pode **aceitar conexões de entrada**. Clique em **Permitir**.
+- No Chrome do Mac, a página do próprio rádio (`http://ats-mini.local`) e a do app só abrem com a permissão **Ajustes do Sistema › Privacidade e Segurança › Rede Local › Google Chrome** ligada.
+- A página não tem senha, então use só na rede de casa.
 
 ## Atualizar o firmware do rádio
 

@@ -26,6 +26,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
 
 from ats_mini import ATSMini, Status, parse_freq, step_hz
+from web_server import WebBridge
 
 APP_NAME = "ATS Mini Control"
 pg.setConfigOptions(imageAxisOrder="row-major", antialias=True)
@@ -426,6 +427,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scan_pts = []
 
         self.worker = RadioWorker()
+        self.web: WebBridge | None = None
+        self._web_tick = 0
         self.audio = AudioEngine()
 
         self._build_ui()
@@ -447,6 +450,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.worker.target = self._conn_target()
         self.worker.start()
+        if self.settings.value("web_on", False) in (True, "true"):
+            self.web_btn.setChecked(True)
         QtCore.QTimer.singleShot(300, self._start_audio)
 
     # ------------------------------------------------------------------ UI
@@ -532,6 +537,18 @@ class MainWindow(QtWidgets.QMainWindow):
         goto.addWidget(self.freq_edit)
         goto.addWidget(go)
         right.addLayout(goto)
+        web_row = QtWidgets.QHBoxLayout()
+        web_row.addStretch(1)
+        self.web_link = QtWidgets.QLabel("", objectName="weblink")
+        self.web_link.setOpenExternalLinks(True)
+        self.web_link.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        self.web_btn = QtWidgets.QPushButton("🌐 Web")
+        self.web_btn.setCheckable(True)
+        self.web_btn.setToolTip("Controle pelo navegador de qualquer aparelho da rede")
+        self.web_btn.toggled.connect(self._web_toggle)
+        web_row.addWidget(self.web_link)
+        web_row.addWidget(self.web_btn)
+        right.addLayout(web_row)
         self.busy_label = QtWidgets.QLabel("", objectName="busy")
         right.addWidget(self.busy_label, 0, Qt.AlignRight)
         hl.addLayout(right, 0)
@@ -842,6 +859,36 @@ class MainWindow(QtWidgets.QMainWindow):
         w.error.connect(lambda m: self.statusBar().showMessage(f"⚠︎ {m}", 8000))
         w.result.connect(self._on_result)
         w.scan_point.connect(self._on_scan_point)
+        w.status.connect(lambda st: self.web and self.web.publish_status(st))
+        w.busy.connect(lambda b: self.web and self.web.publish_busy(b))
+        w.error.connect(lambda m: self.web and self.web.publish_error(m))
+        w.connected.connect(lambda p: self.web and self.web.publish_conn(f"conectado {p}"))
+        w.disconnected.connect(lambda m: self.web and self.web.publish_conn(f"desconectado: {m}"))
+
+    # -------------------------------------------------------------- web
+    def _web_toggle(self, on):
+        self.settings.setValue("web_on", on)
+        if on:
+            port = int(self.settings.value("web_port", 8073))
+            self.web = WebBridge(lambda fn: self.worker.submit(fn, "", "Comando pelo navegador"), port)
+            try:
+                self.web.start()
+            except OSError as e:
+                self.web = None
+                self.web_btn.setChecked(False)
+                self.statusBar().showMessage(f"Não consegui abrir o servidor web na porta {port}: {e}", 8000)
+                return
+            if self.last:
+                self.web.publish_status(self.last)
+            self.web.publish_conn(self.conn_badge.text().lstrip("● "))
+            url = self.web.url
+            self.web_link.setText(f'<a style="color:{DIGITS}" href="{url}">{url}</a>')
+            self.statusBar().showMessage(f"Controle pelo navegador em {url}", 8000)
+        else:
+            if self.web:
+                self.web.stop()
+            self.web = None
+            self.web_link.setText("")
 
     def _conn_target(self):
         if self.conn_mode.currentText() == "Wi-Fi":
@@ -1093,6 +1140,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bin_hz = bin_hz
         freqs = np.arange(len(db)) * bin_hz
 
+        if self.web:
+            self._web_tick += 1
+            if self._web_tick % 2 == 0:  # ~12 linhas por segundo para o navegador
+                self.web.publish_row(db, bin_hz)
         lsb = self.last is not None and self.last.mode == "LSB"
         if lsb:
             xs = -freqs[::-1]
@@ -1269,6 +1320,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings.setValue("geometry", self.saveGeometry())
         self.dsp_timer.stop()
         self.audio.stop()
+        if self.web:
+            self.web.stop()
         self.worker.stop()
         super().closeEvent(ev)
 
