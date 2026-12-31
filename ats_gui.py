@@ -281,6 +281,23 @@ class Ft8Signals(QtCore.QObject):
     tick = Signal(float)
 
 
+class Ft8Window(QtWidgets.QWidget):
+    """Janela própria do FT8, para usar grande ou em outro monitor."""
+    closed = Signal()
+
+    def __init__(self, parent):
+        super().__init__(parent, Qt.Window)
+        self.setWindowTitle("FT8 — ATS Mini Control")
+        self.lay = QtWidgets.QVBoxLayout(self)
+        self.lay.setContentsMargins(12, 12, 12, 12)
+        self.closing_app = False
+
+    def closeEvent(self, ev):
+        if not self.closing_app:
+            self.closed.emit()
+        super().closeEvent(ev)
+
+
 class SMeter(QtWidgets.QWidget):
     """S-meter: 0..34 dBµV = S0..S9, depois +10..+40 dB."""
     SEGS = 34
@@ -832,9 +849,70 @@ class MainWindow(QtWidgets.QMainWindow):
             self.split.setSizes(self._split_normal)
             self._split_normal = None
 
+    FT8_WF_ROWS = 480          # 4 linhas/s → 2 minutos (8 ciclos)
+    FT8_WF_MAX_HZ = 3200
+
     def _tab_ft8(self):
+        # a aba guarda o painel; quando ele vai para a janela, fica um aviso no lugar
+        self.ft8_tab = QtWidgets.QWidget()
+        tl = QtWidgets.QVBoxLayout(self.ft8_tab)
+        tl.setContentsMargins(0, 0, 0, 0)
+        self.ft8_away = QtWidgets.QWidget()
+        al = QtWidgets.QHBoxLayout(self.ft8_away)
+        al.addWidget(QtWidgets.QLabel("O FT8 está aberto numa janela separada.", objectName="muted"))
+        back = QtWidgets.QPushButton("Trazer de volta para a aba")
+        back.clicked.connect(lambda: self._ft8_detach(False))
+        al.addWidget(back)
+        al.addStretch(1)
+        self.ft8_away.hide()
+        tl.addWidget(self.ft8_away)
+        self.ft8_panel = self._ft8_panel()
+        tl.addWidget(self.ft8_panel)
+        self.ft8_win = Ft8Window(self)
+        self.ft8_win.setWindowIcon(make_icon())
+        self.ft8_win.closed.connect(lambda: self._ft8_detach(False))
+        self._apply_cmap(self.cmap_combo.currentText())
+        if self.settings.value("ft8_detached", False, type=bool):
+            QtCore.QTimer.singleShot(300, lambda: self._ft8_detach(True))
+        return self.ft8_tab
+
+    def _ft8_detach(self, out):
+        """Leva o painel FT8 para a janela separada (out=True) ou de volta para a aba."""
+        if out == (self.ft8_panel.parent() is self.ft8_win):
+            if out:
+                self.ft8_win.raise_()
+                self.ft8_win.activateWindow()
+            return
+        if out:
+            self.ft8_tab.layout().removeWidget(self.ft8_panel)
+            self.ft8_win.lay.addWidget(self.ft8_panel)
+            self.ft8_away.show()
+            self.ft8_wf_box.show()
+            self.ft8_table.setFont(QtGui.QFont("Menlo", 13))
+            self.ft8_table.verticalHeader().setDefaultSectionSize(24)
+            self.ft8_pop.setText("↙ Voltar para a aba")
+            geo = self.settings.value("ft8_geometry")
+            if geo is None or not self.ft8_win.restoreGeometry(geo):
+                self.ft8_win.resize(1100, 820)
+            self.ft8_win.show()
+            self.ft8_win.raise_()
+            self.ft8_win.activateWindow()
+        else:
+            self.settings.setValue("ft8_geometry", self.ft8_win.saveGeometry())
+            self.ft8_win.lay.removeWidget(self.ft8_panel)
+            self.ft8_tab.layout().addWidget(self.ft8_panel)
+            self.ft8_away.hide()
+            self.ft8_wf_box.hide()
+            self.ft8_table.setFont(QtGui.QFont("Menlo", 11))
+            self.ft8_table.verticalHeader().setDefaultSectionSize(20)
+            self.ft8_pop.setText("↗ Janela separada")
+            self.ft8_win.hide()
+        self.settings.setValue("ft8_detached", out)
+
+    def _ft8_panel(self):
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
         top = QtWidgets.QHBoxLayout()
         self.ft8_btn = QtWidgets.QPushButton("▶ Decodificar FT8", objectName="primary")
         self.ft8_btn.setCheckable(True)
@@ -858,15 +936,49 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ft8_call.setFixedWidth(90)
         self.ft8_call.textChanged.connect(lambda t: self.settings.setValue("callsign", t.strip().upper()))
         top.addWidget(self.ft8_call)
+        self.ft8_cq_only = QtWidgets.QCheckBox("Só CQ e meu indicativo")
+        self.ft8_cq_only.toggled.connect(self._ft8_filter)
+        top.addWidget(self.ft8_cq_only)
         clear = QtWidgets.QPushButton("Limpar")
         clear.clicked.connect(lambda: (self.ft8_table.setRowCount(0), self._ft8_status("")))
         top.addWidget(clear)
         top.addStretch(1)
+        self.ft8_pop = QtWidgets.QPushButton("↗ Janela separada")
+        self.ft8_pop.setToolTip("Abre o FT8 numa janela própria, que pode ir para outro monitor")
+        self.ft8_pop.clicked.connect(lambda: self._ft8_detach(self.ft8_panel.parent() is not self.ft8_win))
         self.ft8_next = QtWidgets.QLabel("", objectName="muted")
         top.addWidget(self.ft8_next)
+        top.addWidget(self.ft8_pop)
         lay.addLayout(top)
         self.ft8_info = QtWidgets.QLabel("", objectName="muted")
         lay.addWidget(self.ft8_info)
+
+        # waterfall próprio do FT8 (0–3,2 kHz, 2 minutos), só na janela separada
+        self.ft8_wf_box = pg.GraphicsLayoutWidget()
+        self.ft8_wf_box.setBackground(BG)
+        self.ft8_wf_box.setMinimumHeight(260)
+        ax = pg.AxisItem("bottom")
+        ax.setLabel("Hz de áudio")
+        self.ft8_wf_plot = self.ft8_wf_box.addPlot(axisItems={"bottom": ax})
+        self.ft8_wf_plot.setMouseEnabled(False, False)
+        self.ft8_wf_plot.hideButtons()
+        self.ft8_wf_plot.invertY(True)
+        self.ft8_wf_plot.getAxis("left").setStyle(showValues=False)
+        self.ft8_wf_plot.getAxis("left").setWidth(8)
+        self.ft8_wf_img = pg.ImageItem()
+        self.ft8_wf_plot.addItem(self.ft8_wf_img)
+        self.ft8_wf_plot.setXRange(0, self.FT8_WF_MAX_HZ, padding=0)
+        self.ft8_wf_plot.setYRange(0, self.FT8_WF_ROWS, padding=0)
+        self.ft8_wf = None
+        self.ft8_wf_acc = None
+        self.ft8_wf_t = 0.0
+        self.ft8_wf_items = []        # [(item, y)] que descem junto com o waterfall
+        self.ft8_wf_box.scene().sigMouseClicked.connect(self._ft8_wf_click)
+        self.ft8_wf_box.setCursor(Qt.CrossCursor)
+        self.ft8_wf_box.setToolTip("Clique num sinal para sintonizar o rádio nele (USB)")
+        self.ft8_wf_box.hide()
+        lay.addWidget(self.ft8_wf_box, 3)
+
         self.ft8_table = QtWidgets.QTableWidget(0, 5)
         self.ft8_table.setHorizontalHeaderLabels(["UTC", "dB", "DT", "Áudio (Hz)", "Mensagem"])
         hh = self.ft8_table.horizontalHeader()
@@ -878,13 +990,102 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ft8_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.ft8_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.ft8_table.setFont(QtGui.QFont("Menlo", 11))
-        lay.addWidget(self.ft8_table, 1)
+        lay.addWidget(self.ft8_table, 2)
         if not ft8.available():
             self.ft8_btn.setEnabled(False)
             self._ft8_status("Decodificador não encontrado: rode tools/build_ft8.sh e reinstale o app.")
         else:
             self._ft8_status("FT8 usa USB. Escolha a banda, clique em Ir e depois em Decodificar.")
         return w
+
+    def _ft8_filter(self, *_):
+        only = self.ft8_cq_only.isChecked()
+        t = self.ft8_table
+        for r in range(t.rowCount()):
+            it = t.item(r, 4)
+            keep = (not only) or it is None or bool(it.data(Qt.UserRole))
+            t.setRowHidden(r, not keep)
+
+    def _ft8_wf_row(self, db_full, res):
+        """Recebe o espectro de alta resolução; acumula e solta 4 linhas por segundo."""
+        nb = int(self.FT8_WF_MAX_HZ / res)
+        row = db_full[:nb]
+        if self.ft8_wf is None or self.ft8_wf.shape[1] != nb:
+            self.ft8_wf = np.full((self.FT8_WF_ROWS, nb), -300, np.float32)
+            self.ft8_wf_img.setImage(self.ft8_wf, autoLevels=False, levels=(-120, -60))
+            self.ft8_wf_img.setRect(QtCore.QRectF(-res / 2, 0, res * nb, self.FT8_WF_ROWS))
+            self.ft8_wf_acc = None
+        self.ft8_wf_acc = row if self.ft8_wf_acc is None else np.maximum(self.ft8_wf_acc, row)
+        now = time.monotonic()
+        if now - self.ft8_wf_t < 0.25:
+            return
+        self.ft8_wf_t = now
+        self.ft8_wf = np.roll(self.ft8_wf, 1, axis=0)
+        self.ft8_wf[0] = self.ft8_wf_acc
+        self.ft8_wf_acc = None
+        if not self.ft8_wf_box.isVisible():
+            return
+        fl = float(np.percentile(self.ft8_wf[0], 30))
+        lo = fl - 6 + self.lvl.value()
+        self.ft8_wf_img.setImage(self.ft8_wf, autoLevels=False, levels=(lo, lo + self.rng.value()))
+        keep = []
+        for it, y in self.ft8_wf_items:
+            y += 1
+            if y > self.FT8_WF_ROWS:
+                self.ft8_wf_plot.removeItem(it)
+                continue
+            it.setPos(it.pos().x(), y) if isinstance(it, pg.TextItem) else it.setValue(y)
+            keep.append((it, y))
+        self.ft8_wf_items = keep
+
+    def _ft8_wf_mark(self, utc, decodes, mine):
+        """Marca o ciclo que acabou de ser decodificado: linha com a hora e os indicativos."""
+        rows_ago = int(round((time.time() % 15) * 4))      # quantas linhas desde o fim do ciclo
+        y_end = rows_ago
+        y_mid = rows_ago + 30                               # meio do ciclo de 15 s (60 linhas)
+        line = pg.InfiniteLine(pos=y_end + 60, angle=0, pen=pg.mkPen((255, 255, 255, 70), style=Qt.DashLine))
+        line.setZValue(5)
+        self.ft8_wf_plot.addItem(line)
+        self.ft8_wf_items.append((line, y_end + 60))
+        hora = pg.TextItem(f"{utc[:2]}:{utc[2:4]}:{utc[4:]}", color=MUTED, anchor=(0, 1),
+                           fill=pg.mkBrush(10, 14, 22, 200))
+        hora.setZValue(6)
+        hora.setPos(8, y_end + 60)
+        self.ft8_wf_plot.addItem(hora)
+        self.ft8_wf_items.append((hora, y_end + 60))
+        # largura de um rótulo em Hz, para afastar os vizinhos na vertical
+        px_per_hz = max(self.ft8_wf_plot.vb.width(), 1) / self.FT8_WF_MAX_HZ
+        prev = []          # (freq_fim, linha) dos rótulos já colocados
+        for d in sorted(decodes, key=lambda d: d.freq):
+            me = bool(mine and mine in d.message.split())
+            label = ft8.sender(d.message)
+            color = RED if me else (GREEN if d.is_cq else "#e2e8f0")
+            x = d.freq + 55
+            width_hz = (len(label) * 9 + 12) / px_per_hz
+            lane = 0
+            while any(x < end and ln == lane for end, ln in prev):
+                lane += 1
+            prev.append((x + width_hz, lane))
+            y = y_mid - 14 + lane * 9
+            ti = pg.TextItem(label, color=color, anchor=(0, 0.5), fill=pg.mkBrush(10, 14, 22, 190))
+            ti.setFont(QtGui.QFont("Menlo", 12, QtGui.QFont.Bold))
+            ti.setZValue(7)
+            ti.setPos(x, y)
+            self.ft8_wf_plot.addItem(ti)
+            self.ft8_wf_items.append((ti, y))
+
+    def _ft8_wf_click(self, ev):
+        if ev.button() != Qt.LeftButton:
+            return
+        vb = self.ft8_wf_plot.vb
+        if not self.ft8_wf_plot.sceneBoundingRect().contains(ev.scenePos()):
+            return
+        audio_hz = vb.mapSceneToView(ev.scenePos()).x()
+        st = self.last
+        if not st or st.mode != "USB" or not (0 < audio_hz < self.FT8_WF_MAX_HZ):
+            return
+        target = int(round((st.hz + audio_hz - 1500) / 10.0) * 10)   # deixa o sinal em ~1500 Hz
+        self._cmd(lambda r: r.tune(target, change_band=False), f"Sintonizando {target / 1e3:.2f} kHz")
 
     def _ft8_status(self, text):
         self.ft8_info.setText(text)
@@ -917,6 +1118,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.ft8_btn.isChecked():
             return
         st = self.last
+        if st:
+            i = self.ft8_band.findData(st.hz)
+            if i >= 0 and i != self.ft8_band.currentIndex():
+                self.ft8_band.setCurrentIndex(i)
         mine = self.ft8_call.text().strip().upper()
         hhmmss = f"{utc[:2]}:{utc[2:4]}:{utc[4:]}"
         self.ft8_count += len(decodes)
@@ -939,6 +1144,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 color = QtGui.QColor(GREEN)
             for c, v in enumerate(vals):
                 it = QtWidgets.QTableWidgetItem(v)
+                it.setData(Qt.UserRole, color is not None)
                 if c in (1, 2, 3):
                     it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 if color is not None:
@@ -953,13 +1159,16 @@ class MainWindow(QtWidgets.QMainWindow):
             t.setRowHeight(len(decodes), 3)
         while t.rowCount() > 1500:
             t.removeRow(t.rowCount() - 1)
+        if self.ft8_cq_only.isChecked():
+            self._ft8_filter()
         t.setUpdatesEnabled(True)
+        if st and st.mode == "USB":
+            self._ft8_wf_mark(utc, decodes, mine)
         # nomes no waterfall, sobre a trilha de cada sinal (só faz sentido em USB)
         self._clear_ft8_labels()
         if st and st.mode == "USB":
             for d in decodes:
-                words = [x for x in d.message.split() if x not in ("CQ", "DX", "RR73", "73", "RRR")]
-                label = words[1] if len(words) > 1 else (words[0] if words else d.message)
+                label = ft8.sender(d.message)
                 color = RED if (mine and mine in d.message.split()) else (GREEN if d.is_cq else "#e2e8f0")
                 ti = pg.TextItem(label, color=color, anchor=(0.5, 0), fill=pg.mkBrush(10, 14, 22, 170))
                 ti.setPos(d.freq + 22, 4)
@@ -1039,6 +1248,8 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             cmap = pg.colormap.get("inferno")
         self.wf_img.setColorMap(cmap)
+        if hasattr(self, "ft8_wf_img"):
+            self.ft8_wf_img.setColorMap(cmap)
         self.settings.setValue("cmap", name)
 
     # -------------------------------------------------------------- worker
@@ -1321,6 +1532,8 @@ class MainWindow(QtWidgets.QMainWindow):
         X = np.fft.rfft(x * self.win)
         db = 20 * np.log10(np.abs(X) / (self.win.sum() / 2) + 1e-12)
         res = sr / self.FFT_N
+        if self.ft8_win.isVisible():
+            self._ft8_wf_row(db, res)
         span = self.span_combo.currentData()
         nb = min(len(db), int(span / res))
         db = db[:nb]
@@ -1510,6 +1723,10 @@ class MainWindow(QtWidgets.QMainWindow):
     # --------------------------------------------------------------
     def closeEvent(self, ev):
         self.settings.setValue("geometry", self.saveGeometry())
+        if self.ft8_win.isVisible():
+            self.settings.setValue("ft8_geometry", self.ft8_win.saveGeometry())
+        self.ft8_win.closing_app = True
+        self.ft8_win.close()
         self.dsp_timer.stop()
         self.ft8_dec.stop()
         self.audio.stop()

@@ -30,6 +30,20 @@ FT8_BANDS = [
 ]
 
 
+def sender(message: str) -> str:
+    """Indicativo de quem transmitiu a mensagem: em "CQ [DX|POTA…] PY2XX GG66" é PY2XX;
+    em "PY2AA PY2XX -10" é o segundo (PY2XX)."""
+    w = message.split()
+    if not w:
+        return message
+    if w[0] == "CQ":
+        rest = w[1:]
+        if len(rest) >= 2 and rest[0].isalpha() and len(rest[0]) <= 4:   # CQ DX, CQ POTA, CQ NA…
+            rest = rest[1:]
+        return rest[0] if rest else message
+    return w[1] if len(w) > 1 else w[0]
+
+
 @dataclass
 class Decode:
     utc: str          # "HHMMSS" do início do ciclo
