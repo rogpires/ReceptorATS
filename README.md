@@ -131,7 +131,7 @@ A aba **FT8** do app decodifica o modo digital FT8 a partir do áudio do rádio.
 - O **relógio do Mac precisa estar certo**, com erro abaixo de cerca de 1 s. Confira com `sntp time.apple.com`.
 - **Sobre o áudio:** com o microfone da webcam ouvindo o alto-falante só passam os sinais mais fortes. Um cabo da saída de fone do rádio para uma placa de som USB rende muito mais decodificações.
 - O app só recebe, não transmite.
-- **Janela separada:** o botão **↗ Janela separada** leva o FT8 para uma janela própria, que pode ir para outro monitor. Ela tem um waterfall de 0 a 3,2 kHz com 2 minutos de histórico, a hora de cada ciclo e o indicativo de cada estação sobre o sinal. Clicar num sinal sintoniza o rádio para deixá-lo em ~1500 Hz. O app lembra a posição da janela e reabre nela.
+- **Janela separada:** o botão **↗ Janela separada** leva o FT8 para uma janela própria, que pode ir para outro monitor. Ela mostra a lista de mensagens e o painel **Estações ouvidas**: cada indicativo uma vez, com locator, último SNR, frequência, hora e quantas vezes foi ouvido. O app lembra a posição da janela e reabre nela.
 - **Só CQ e meu indicativo** esconde o resto da conversa na lista.
 
 ## Controle pelo navegador

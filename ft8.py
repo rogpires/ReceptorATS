@@ -44,6 +44,17 @@ def sender(message: str) -> str:
     return w[1] if len(w) > 1 else w[0]
 
 
+_GRID = re.compile(r"^[A-R]{2}[0-9]{2}$")
+
+
+def grid(message: str) -> str:
+    """Locator de 4 caracteres no fim da mensagem (ex.: "CQ PY2XX GG66" → GG66), se houver."""
+    w = message.split()
+    if w and _GRID.match(w[-1]) and w[-1] != "RR73":
+        return w[-1]
+    return ""
+
+
 @dataclass
 class Decode:
     utc: str          # "HHMMSS" do início do ciclo
